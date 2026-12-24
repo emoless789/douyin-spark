@@ -1,16 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect } from 'react'
 import type { ReactNode } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { MotionConfig } from 'motion/react'
-import type { ToastFn, View } from './lib/types'
-import { uid } from './lib/format'
+import type { View } from './lib/types'
 import { useI18n } from './lib/i18n'
 import { parseView, useTheme } from './lib/hooks'
 import { useWorkspace } from './lib/useWorkspace'
 import type { AuthInput } from './lib/useWorkspace'
 import { AppShell } from './components/AppShell'
 import { ToastViewport } from './components/Toast'
-import type { ToastItem } from './components/Toast'
+import { useToasts } from './lib/useToasts'
 import { Spinner } from './components/ui'
 import { AuthPage } from './pages/AuthPage'
 import { TodayPage } from './pages/TodayPage'
@@ -26,33 +25,7 @@ export default function App() {
   const { locale } = useI18n()
   const { pathname, hash } = useLocation()
   const navigate = useNavigate()
-  const [toasts, setToasts] = useState<ToastItem[]>([])
-  const timers = useRef(new Map<string, number>())
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((current) => current.filter((item) => item.id !== id))
-    const timer = timers.current.get(id)
-    if (timer) {
-      window.clearTimeout(timer)
-      timers.current.delete(id)
-    }
-  }, [])
-
-  const toast = useCallback<ToastFn>(
-    (title, options) => {
-      const id = uid('toast')
-      setToasts((current) => [
-        ...current.slice(-2),
-        { id, title, description: options?.description, tone: options?.tone },
-      ])
-      const timer = window.setTimeout(() => {
-        setToasts((current) => current.filter((item) => item.id !== id))
-        timers.current.delete(id)
-      }, 3800)
-      timers.current.set(id, timer)
-    },
-    [],
-  )
+  const { toasts, toast, dismissToast } = useToasts()
 
   const workspace = useWorkspace(locale, {
     onError: (message) => toast(message, { tone: 'error' }),
@@ -60,14 +33,6 @@ export default function App() {
   const { state } = workspace
   const view: View = parseView(pathname)
   const { theme, preference, toggleTheme, setTheme } = useTheme()
-
-  useEffect(() => {
-    const currentTimers = timers.current
-    return () => {
-      currentTimers.forEach((timer) => window.clearTimeout(timer))
-      currentTimers.clear()
-    }
-  }, [])
 
   useEffect(() => {
     // Hash links scroll to their own section inside the page instead.
@@ -94,7 +59,7 @@ export default function App() {
   if (pathname === '/admin' || pathname.startsWith('/admin/')) {
     return (
       <MotionConfig reducedMotion="user">
-        <AdminApp />
+        <AdminApp themePreference={preference} onSetTheme={setTheme} />
       </MotionConfig>
     )
   }
@@ -145,6 +110,7 @@ export default function App() {
     content = (
       <AuthPage
         onLogin={handleLogin}
+        onNotify={toast}
         theme={theme}
         onToggleTheme={toggleTheme}
       />

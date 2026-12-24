@@ -3,7 +3,9 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use chrono::{Datelike, Local, TimeZone};
 use douyin_fire_backend::config::Config;
+use douyin_fire_backend::domain::models::DouyinAccount;
 use douyin_fire_backend::infrastructure::db::Db;
+use douyin_fire_backend::infrastructure::email::{EmailSettings, PURPOSE_REGISTER, SETTINGS_KEY, code_hash};
 use douyin_fire_backend::app::scheduler;
 use douyin_fire_backend::app::state::AppState;
 use douyin_fire_backend::app::api;
@@ -26,7 +28,6 @@ fn test_cfg() -> Config {
         ],
         cookie_secure: false,
         device_path: std::env::temp_dir().join(format!("spark-test-device-{}.json", Uuid::new_v4())),
-        demo_connect: true,
         scheduler_enabled: false,
         scheduler_interval_secs: 15,
         session_ttl_secs: 3600,
@@ -43,8 +44,40 @@ async fn test_state() -> (AppState, Router) {
         .await
         .expect("connect test database");
     let state = AppState::new(cfg, db);
+    enable_email_codes(&state).await;
     let app = api::app(state.clone());
     (state, app)
+}
+
+/// Sign-up always needs a verification code. Tests switch the channel on and
+/// seed a known code for each address instead of calling a mail provider.
+const TEST_CODE: &str = "123456";
+
+async fn enable_email_codes(state: &AppState) {
+    let settings = EmailSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    state
+        .db
+        .put_setting(SETTINGS_KEY, &serde_json::to_string(&settings).unwrap())
+        .await
+        .expect("enable email codes");
+}
+
+async fn register_req(state: &AppState, mut body: Value) -> Request<Body> {
+    let email = body["email"].as_str().expect("email").to_lowercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    state
+        .db
+        .save_email_code(&email, PURPOSE_REGISTER, &code_hash(&email, TEST_CODE), now, now + 600_000)
+        .await
+        .expect("seed code");
+    body["code"] = json!(TEST_CODE);
+    json_req("POST", "/api/auth/register", body, None)
 }
 
 async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
@@ -90,31 +123,81 @@ fn cookie_from(headers: &HeaderMap) -> Option<String> {
         .filter(|c| !c.ends_with('='))
 }
 
-async fn demo(app: &Router, locale: &str) -> String {
+/// Registers a real account through the public sign-up endpoint and returns
+/// its session cookie. Each call uses a fresh address, so it can be repeated.
+async fn register_user(state: &AppState, app: &Router, name: &str) -> String {
+    register_user_with_email(state, app, name).await.0
+}
+
+/// Registers an account that already has a Douyin connection record. Friends
+/// can only be added to a connected account; it has no session, so sends fail.
+async fn register_connected_user(state: &AppState, app: &Router, name: &str) -> String {
+    let (cookie, email) = register_user_with_email(state, app, name).await;
+    let user_id = state
+        .db
+        .find_user_by_email(&email.to_lowercase())
+        .await
+        .unwrap()
+        .expect("registered user")
+        .id;
+    state
+        .db
+        .attach_real_account(
+            &user_id,
+            DouyinAccount {
+                nickname: "测试抖音".to_string(),
+                douyin_id: "dy_test_acct".to_string(),
+                method: "qr".to_string(),
+                connected_at: 0,
+                avatar: None,
+            },
+        )
+        .await
+        .unwrap();
+    cookie
+}
+
+/// Like `register_user`, also returning the address the account was created with.
+async fn register_user_with_email(state: &AppState, app: &Router, name: &str) -> (String, String) {
+    let email = format!("{}@example.com", Uuid::new_v4().simple());
+    let lower = email.to_lowercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    state
+        .db
+        .save_email_code(&lower, PURPOSE_REGISTER, &code_hash(&lower, TEST_CODE), now, now + 600_000)
+        .await
+        .expect("seed code");
     let (status, headers, _) = send(
         app,
-        json_req("POST", "/api/auth/demo", json!({ "locale": locale }), None),
+        json_req(
+            "POST",
+            "/api/auth/register",
+            json!({ "name": name, "email": email, "password": "secret123", "code": TEST_CODE }),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    cookie_from(&headers).expect("demo session cookie")
+    (cookie_from(&headers).expect("user session cookie"), email)
 }
 
 #[tokio::test]
 async fn register_login_logout_flow() {
-    let (_state, app) = test_state().await;
+    let (state, app) = test_state().await;
 
     let (status, _, _) = send(&app, get_req("/api/workspace", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, _, body) = send(
         &app,
-        json_req(
-            "POST",
-            "/api/auth/register",
+        register_req(
+            &state,
             json!({"name": " Alice ", "email": "Alice@Example.com", "password": "secret123"}),
-            None,
-        ),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -129,12 +212,11 @@ async fn register_login_logout_flow() {
     // The first request response also sets a cookie.
     let (_, headers, _) = send(
         &app,
-        json_req(
-            "POST",
-            "/api/auth/register",
+        register_req(
+            &state,
             json!({"name": "Bob", "email": "bob@example.com", "password": "secret123"}),
-            None,
-        ),
+        )
+        .await,
     )
     .await;
     let bob_cookie = cookie_from(&headers).expect("bob cookie");
@@ -142,12 +224,11 @@ async fn register_login_logout_flow() {
 
     let (status, _, body) = send(
         &app,
-        json_req(
-            "POST",
-            "/api/auth/register",
+        register_req(
+            &state,
             json!({"name": "Alice 2", "email": "alice@example.com", "password": "secret123"}),
-            None,
-        ),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -155,24 +236,22 @@ async fn register_login_logout_flow() {
 
     let (status, _, _) = send(
         &app,
-        json_req(
-            "POST",
-            "/api/auth/register",
+        register_req(
+            &state,
             json!({"name": "X", "email": "not-an-email", "password": "secret123"}),
-            None,
-        ),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, _, _) = send(
         &app,
-        json_req(
-            "POST",
-            "/api/auth/register",
+        register_req(
+            &state,
             json!({"name": "X", "email": "x@example.com", "password": "123"}),
-            None,
-        ),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -218,16 +297,15 @@ async fn register_login_logout_flow() {
 
 #[tokio::test]
 async fn change_password_and_delete_account_flow() {
-    let (_state, app) = test_state().await;
+    let (state, app) = test_state().await;
 
     let (status, headers, _) = send(
         &app,
-        json_req(
-            "POST",
-            "/api/auth/register",
+        register_req(
+            &state,
             json!({"name": "Carol", "email": "carol@example.com", "password": "secret123"}),
-            None,
-        ),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -332,31 +410,48 @@ async fn change_password_and_delete_account_flow() {
     // The email is free again once the account is gone.
     let (status, _, _) = send(
         &app,
-        json_req(
-            "POST",
-            "/api/auth/register",
+        register_req(
+            &state,
             json!({"name": "Carol", "email": "carol@example.com", "password": "secret123"}),
-            None,
-        ),
+        )
+        .await,
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
 }
 
 #[tokio::test]
-async fn demo_workspace_and_mutations() {
-    let (_state, app) = test_state().await;
-    let cookie = demo(&app, "zh").await;
+async fn workspace_mutations_on_a_new_account() {
+    let (state, app) = test_state().await;
+    let cookie = register_connected_user(&state, &app, "林夏").await;
 
+    // A new account starts with no friends, plans, or history; the Douyin connection is bound by the helper.
     let (status, _, ws) = send(&app, get_req("/api/workspace", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ws["user"]["name"], "林夏");
-    assert_eq!(ws["douyin"]["nickname"], "夏夜晚风");
-    assert_eq!(ws["douyin"]["method"], "qr");
-    assert_eq!(ws["sparks"].as_array().unwrap().len(), 5);
-    assert_eq!(ws["schedules"].as_array().unwrap().len(), 5);
-    assert!(!ws["history"].as_array().unwrap().is_empty());
-    assert_eq!(ws["sparks"][0]["id"], "spark-chenyu");
+    assert_eq!(ws["douyin"]["nickname"], "测试抖音");
+    assert_eq!(ws["sparks"].as_array().unwrap().len(), 0);
+    assert_eq!(ws["schedules"].as_array().unwrap().len(), 0);
+    assert_eq!(ws["history"].as_array().unwrap().len(), 0);
+
+    // Add a friend and a plan, which the mutation checks below depend on.
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks",
+            json!({"name": "Only A", "douyinId": "dy_only_a", "tone": "moss", "time": "07:00", "days": [1], "messages": ["hi"]}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ws["sparks"].as_array().unwrap().len(), 1);
+    assert_eq!(ws["schedules"].as_array().unwrap().len(), 1);
+    let schedule_id = ws["schedules"][0]["id"].as_str().unwrap().to_string();
+    let schedule_path = format!("/api/schedules/{schedule_id}");
+    let toggle_path = format!("/api/schedules/{schedule_id}/toggle");
+    let spark_id = ws["sparks"][0]["id"].as_str().unwrap().to_string();
     let original_created_at = ws["schedules"][0]["createdAt"].clone();
 
     // Profile update
@@ -394,10 +489,10 @@ async fn demo_workspace_and_mutations() {
         &app,
         json_req(
             "PUT",
-            "/api/schedules/schedule-chenyu",
+            schedule_path.as_str(),
             json!({
-                "id": "schedule-chenyu",
-                "sparkId": "spark-chenyu",
+                "id": schedule_id,
+                "sparkId": spark_id,
                 "time": "09:15",
                 "days": [5, 1, 3, 3],
                 "messages": [" 第一条 ", "第二条"],
@@ -415,7 +510,7 @@ async fn demo_workspace_and_mutations() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["id"] == "schedule-chenyu")
+        .find(|s| s["id"] == schedule_id.as_str())
         .unwrap();
     assert_eq!(saved["time"], "09:15");
     assert_eq!(saved["days"], json!([1, 3, 5]));
@@ -428,7 +523,7 @@ async fn demo_workspace_and_mutations() {
         &app,
         json_req(
             "PUT",
-            "/api/schedules/schedule-chenyu",
+            schedule_path.as_str(),
             json!({"time": "25:00", "days": [1], "messages": ["x"], "enabled": true}),
             Some(&cookie),
         ),
@@ -446,7 +541,7 @@ async fn demo_workspace_and_mutations() {
     // Toggle schedule
     let (status, _, ws) = send(
         &app,
-        json_req("POST", "/api/schedules/schedule-chenyu/toggle", json!({}), Some(&cookie)),
+        json_req("POST", toggle_path.as_str(), json!({}), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -454,7 +549,7 @@ async fn demo_workspace_and_mutations() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["id"] == "schedule-chenyu")
+        .find(|s| s["id"] == schedule_id.as_str())
         .unwrap();
     assert_eq!(toggled["enabled"], false);
 
@@ -478,8 +573,8 @@ async fn demo_workspace_and_mutations() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(ws["sparks"].as_array().unwrap().len(), 6);
-    assert_eq!(ws["schedules"].as_array().unwrap().len(), 6);
+    assert_eq!(ws["sparks"].as_array().unwrap().len(), 2);
+    assert_eq!(ws["schedules"].as_array().unwrap().len(), 2);
     let new_spark = ws["sparks"]
         .as_array()
         .unwrap()
@@ -513,30 +608,33 @@ async fn demo_workspace_and_mutations() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Send now (beibei's paused plan has no delivery today)
+    // Send now. With no Douyin session the send is recorded as failed, and the
+    // rotation position stays where it was.
     let before = ws["history"].as_array().unwrap().len();
+    let next_before = ws["schedules"][0]["nextIndex"].as_u64().unwrap();
+    let send_path = format!("/api/schedules/{schedule_id}/send");
     let (status, _, ws) = send(
         &app,
-        json_req("POST", "/api/schedules/schedule-beibei/send", json!({}), Some(&cookie)),
+        json_req("POST", send_path.as_str(), json!({}), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ws["history"].as_array().unwrap().len(), before + 1);
     let latest = &ws["history"][0];
-    assert_eq!(latest["scheduleId"], "schedule-beibei");
-    assert_eq!(latest["status"], "sent");
-    let beibei = ws["schedules"]
+    assert_eq!(latest["scheduleId"], schedule_id.as_str());
+    assert_eq!(latest["status"], "failed");
+    let planned = ws["schedules"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["id"] == "schedule-beibei")
+        .find(|s| s["id"] == schedule_id.as_str())
         .unwrap();
-    assert_eq!(beibei["nextIndex"], 2);
+    assert_eq!(planned["nextIndex"].as_u64().unwrap(), next_before);
 
     // A plan never sends twice on the same day.
     let (status, _, body) = send(
         &app,
-        json_req("POST", "/api/schedules/schedule-beibei/send", json!({}), Some(&cookie)),
+        json_req("POST", send_path.as_str(), json!({}), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -552,6 +650,7 @@ async fn demo_workspace_and_mutations() {
         .as_str()
         .unwrap()
         .to_string();
+    // Retrying without a Douyin session cannot succeed, so the delivery stays failed.
     let (status, _, ws) = send(
         &app,
         json_req("POST", &format!("/api/deliveries/{failed_id}/retry"), json!({}), Some(&cookie)),
@@ -564,17 +663,9 @@ async fn demo_workspace_and_mutations() {
         .iter()
         .find(|d| d["id"] == failed_id.as_str())
         .unwrap();
-    assert_eq!(retried["status"], "sent");
-    assert!(retried.get("error").is_none());
+    assert_eq!(retried["status"], "failed");
 
-    let (status, _, _) = send(
-        &app,
-        json_req("POST", &format!("/api/deliveries/{failed_id}/retry"), json!({}), Some(&cookie)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Disconnect / reconnect
+    // Disconnect removes the Douyin account, so sending is refused again.
     let (status, _, ws) = send(
         &app,
         Request::builder()
@@ -588,34 +679,26 @@ async fn demo_workspace_and_mutations() {
     assert_eq!(status, StatusCode::OK);
     assert!(ws["douyin"].is_null());
 
-    let (status, _, _) = send(
+    let (status, _, body) = send(
         &app,
-        json_req("POST", "/api/schedules/schedule-beibei/send", json!({}), Some(&cookie)),
+        json_req("POST", send_path.as_str(), json!({}), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    let (status, _, ws) = send(
-        &app,
-        json_req("POST", "/api/douyin/demo-connect", json!({"method": "password", "nickname": "演示号"}), Some(&cookie)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(ws["douyin"]["nickname"], "演示号");
-    assert_eq!(ws["douyin"]["method"], "password");
+    assert!(body["error"].as_str().unwrap().contains("请先连接抖音账号"));
 }
 
 #[tokio::test]
 async fn users_are_isolated() {
-    let (_state, app) = test_state().await;
-    let a = demo(&app, "zh").await;
-    let b = demo(&app, "en").await;
+    let (state, app) = test_state().await;
+    let a = register_connected_user(&state, &app, "Alice").await;
+    let b = register_connected_user(&state, &app, "Bob").await;
 
     let (_, _, ws_a) = send(&app, get_req("/api/workspace", Some(&a))).await;
     let (_, _, ws_b) = send(&app, get_req("/api/workspace", Some(&b))).await;
-    assert_eq!(ws_a["user"]["name"], "林夏");
-    assert_eq!(ws_b["user"]["name"], "Lin Xia");
-    assert_eq!(ws_b["sparks"][0]["name"], "Chen Yu");
+    assert_eq!(ws_a["user"]["name"], "Alice");
+    assert_eq!(ws_b["user"]["name"], "Bob");
+    assert_eq!(ws_b["sparks"].as_array().unwrap().len(), 0);
 
     let (status, _, _) = send(
         &app,
@@ -630,7 +713,7 @@ async fn users_are_isolated() {
     assert_eq!(status, StatusCode::OK);
 
     let (_, _, ws_b_after) = send(&app, get_req("/api/workspace", Some(&b))).await;
-    assert_eq!(ws_b_after["sparks"].as_array().unwrap().len(), 5);
+    assert_eq!(ws_b_after["sparks"].as_array().unwrap().len(), 0);
     assert!(
         !ws_b_after["sparks"]
             .as_array()
@@ -642,14 +725,13 @@ async fn users_are_isolated() {
 
 #[tokio::test]
 async fn qr_endpoints_report_missing_signer() {
-    let (_state, app) = test_state().await;
-    let cookie = demo(&app, "zh").await;
+    let (state, app) = test_state().await;
+    let cookie = register_user(&state, &app, "林夏").await;
 
     let (status, _, body) = send(&app, get_req("/api/health", None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["signer"], false);
-    assert_eq!(body["demo_connect"], true);
 
     let (status, _, body) = send(
         &app,
@@ -683,9 +765,22 @@ async fn qr_endpoints_report_missing_signer() {
 #[tokio::test]
 async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
     let (state, app) = test_state().await;
-    let cookie = demo(&app, "zh").await;
-    let (_, _, ws_before) = send(&app, get_req("/api/workspace", Some(&cookie))).await;
-    let history_before = ws_before["history"].as_array().unwrap().len();
+    let cookie = register_connected_user(&state, &app, "林夏").await;
+
+    // Add a friend with an enabled plan. Sends are not connected to Douyin in
+    // this test, so each due delivery is recorded as failed; the assertions
+    // below are about timing and counts, not delivery success.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks",
+            json!({"name": "Beibei", "douyinId": "dy_bb_0621", "tone": "teal", "time": "09:00", "days": [0, 1, 2, 3, 4, 5, 6], "messages": ["hi"], "enabled": true}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     // Deterministic local clock: 20:00:30, with a due slot at 20:00:00.
     let now_dt = Local
@@ -707,16 +802,32 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
         .unwrap()
         .into_iter()
         .next()
-        .expect("demo user");
+        .expect("connected user");
+    let _ = user_id;
+    let user_id = {
+        let ws = state.db.connected_workspaces().await.unwrap();
+        ws.into_iter().next().expect("user with workspace").0
+    };
+    let schedule_id = state
+        .db
+        .load_workspace(&user_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .schedules[0]
+        .id
+        .clone();
+    let ws_before = state.db.load_workspace(&user_id).await.unwrap().unwrap();
+    let history_before = ws_before.history.len();
 
-    // Make beibei's schedule due at 20:00 (it was paused and has no delivery then).
+    // Make the schedule due at 20:00 on today's weekday.
     state
         .db
         .mutate_workspace(&user_id, |ws| {
             let schedule = ws
                 .schedules
                 .iter_mut()
-                .find(|s| s.id == "schedule-beibei")
+                .find(|s| s.id == schedule_id)
                 .unwrap();
             schedule.enabled = true;
             schedule.time = "20:00".to_string();
@@ -732,7 +843,7 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
     let ws = state.db.load_workspace(&user_id).await.unwrap().unwrap();
     assert_eq!(ws.history.len(), history_before);
 
-    // The slot falls inside (since, now] and is delivered exactly once.
+    // The slot falls inside (since, now] and is processed exactly once.
     let since = slot - 15_000;
     scheduler::tick(&state, since, now).await;
     let ws = state.db.load_workspace(&user_id).await.unwrap().unwrap();
@@ -740,12 +851,12 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
     let new_delivery = ws
         .history
         .iter()
-        .find(|d| d.schedule_id == "schedule-beibei")
-        .expect("beibei delivery");
-    assert_eq!(new_delivery.status, "sent");
+        .find(|d| d.schedule_id == schedule_id)
+        .expect("scheduled delivery");
     assert_eq!(new_delivery.scheduled_for, slot);
-    let schedule = ws.schedules.iter().find(|s| s.id == "schedule-beibei").unwrap();
-    assert_eq!(schedule.next_index, 2);
+    let schedule = ws.schedules.iter().find(|s| s.id == schedule_id).unwrap();
+    // One message in the plan, so rotation wraps back to 0 after the send.
+    assert_eq!(schedule.next_index, 0);
 
     // Running the same tick again must not duplicate that day's delivery.
     scheduler::tick(&state, since, now).await;
@@ -754,77 +865,48 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
 }
 
 #[tokio::test]
-async fn real_connection_without_session_fails_and_retry_advances_rotation() {
+async fn failed_send_without_douyin_session_keeps_rotation() {
     let (state, app) = test_state().await;
-    let cookie = demo(&app, "zh").await;
-    let (_, _, ws) = send(&app, get_req("/api/workspace", Some(&cookie))).await;
-    let initial_next = ws["schedules"][4]["nextIndex"].as_u64().unwrap() as usize; // beibei
-    let (user_id, _) = state
-        .db
-        .connected_workspaces()
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("demo user");
+    let cookie = register_connected_user(&state, &app, "林夏").await;
 
-    // Mark the connection as real but without stored Douyin cookies.
-    state
-        .db
-        .mutate_workspace(&user_id, |ws| {
-            ws.douyin.as_mut().unwrap().is_demo = false;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    // A friend with a two-message plan. Sending needs a real Douyin session,
+    // so with none the send is recorded as failed.
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks",
+            json!({"name": "Beibei", "douyinId": "dy_bb_0621", "tone": "teal", "time": "09:00", "days": [0, 1, 2, 3, 4, 5, 6], "messages": ["第一条", "第二条"], "enabled": true}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let schedule_id = ws["schedules"][0]["id"].as_str().unwrap().to_string();
+    let initial_next = ws["schedules"][0]["nextIndex"].as_u64().unwrap() as usize;
+    let send_path = format!("/api/schedules/{schedule_id}/send");
 
     let (status, _, ws) = send(
         &app,
-        json_req("POST", "/api/schedules/schedule-beibei/send", json!({}), Some(&cookie)),
+        json_req("POST", send_path.as_str(), json!({}), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let failed = &ws["history"][0];
     assert_eq!(failed["status"], "failed");
     assert!(failed["error"].as_str().unwrap().contains("会话"));
-    let failed_id = failed["id"].as_str().unwrap().to_string();
-    let next_after_failure = ws["schedules"][4]["nextIndex"].as_u64().unwrap() as usize;
-    assert_eq!(next_after_failure, initial_next);
-
-    // A successful retry consumes the rotation slot for that message.
-    state
-        .db
-        .mutate_workspace(&user_id, |ws| {
-            ws.douyin.as_mut().unwrap().is_demo = true;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let (status, _, ws) = send(
-        &app,
-        json_req("POST", &format!("/api/deliveries/{failed_id}/retry"), json!({}), Some(&cookie)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let retried = ws["history"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["id"] == failed_id.as_str())
-        .unwrap();
-    assert_eq!(retried["status"], "sent");
-    let next_after_retry = ws["schedules"][4]["nextIndex"].as_u64().unwrap() as usize;
-    assert_eq!(next_after_retry, (initial_next + 1) % 3);
+    let next_after_failure = ws["schedules"][0]["nextIndex"].as_u64().unwrap() as usize;
+    assert_eq!(next_after_failure, initial_next, "a failed send must not advance rotation");
 }
 
 #[tokio::test]
-async fn auth_origin_guard_and_demo_rate_limit() {
+async fn auth_origin_guard_rejects_foreign_origins() {
     let (_state, app) = test_state().await;
 
-    // Cross-origin state-changing requests are rejected.
+    // Cross-origin state-changing requests are rejected before reaching a handler.
     let evil = Request::builder()
         .method("POST")
-        .uri("/api/auth/demo")
+        .uri("/api/auth/login")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ORIGIN, "https://evil.example")
         .body(Body::from("{}"))
@@ -833,47 +915,16 @@ async fn auth_origin_guard_and_demo_rate_limit() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body["error"].as_str().is_some());
 
-    // An allowed dev origin passes.
+    // An allowed dev origin gets past the guard (the empty login is then rejected by validation).
     let allowed = Request::builder()
         .method("POST")
-        .uri("/api/auth/demo")
+        .uri("/api/auth/login")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ORIGIN, "http://localhost:5173")
         .body(Body::from("{}"))
         .unwrap();
     let (status, _, _) = send(&app, allowed).await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    // 15 demo logins per window per client; the 16th is throttled.
-    let mut created = 1;
-    for _ in 0..20 {
-        let (status, _, _) = send(
-            &app,
-            json_req("POST", "/api/auth/demo", json!({}), None),
-        )
-        .await;
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            break;
-        }
-        assert_eq!(status, StatusCode::CREATED);
-        created += 1;
-    }
-    assert_eq!(created, 15);
-}
-
-#[tokio::test]
-async fn demo_mode_switch_disables_demo_login() {
-    let mut cfg = test_cfg();
-    cfg.demo_connect = false;
-    let state = AppState::new(cfg, Db::connect_isolated(&test_database_url()).await.unwrap());
-    let app = api::app(state);
-    let (status, _, body) = send(
-        &app,
-        json_req("POST", "/api/auth/demo", json!({}), None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(body["error"].as_str().is_some());
+    assert_ne!(status, StatusCode::FORBIDDEN);
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,21 +1248,27 @@ async fn connect_mock_real_user(
     state: &AppState,
     app: &Router,
 ) -> (String, String) {
-    let cookie = demo(app, "zh").await;
-    let (user_id, _) = state
+    enable_email_codes(state).await;
+    let (cookie, email) = register_user_with_email(state, app, "测试用户").await;
+    let user_id = state
         .db
-        .connected_workspaces()
+        .find_user_by_email(&email.to_lowercase())
         .await
         .unwrap()
-        .into_iter()
-        .next()
-        .expect("demo user");
+        .expect("registered user")
+        .id;
     state
         .db
-        .mutate_workspace(&user_id, |ws| {
-            ws.douyin.as_mut().unwrap().is_demo = false;
-            Ok(())
-        })
+        .attach_real_account(
+            &user_id,
+            DouyinAccount {
+                nickname: "测试抖音".to_string(),
+                douyin_id: "dy_mock_01".to_string(),
+                method: "qr".to_string(),
+                connected_at: now_ms(),
+                avatar: None,
+            },
+        )
         .await
         .unwrap();
     let mut cookies = BTreeMap::new();
@@ -1381,9 +1438,9 @@ async fn real_chat_list_messages_and_read_round_trip() {
 }
 
 #[tokio::test]
-async fn chat_endpoints_reject_demo_account_with_hint() {
+async fn chat_endpoints_require_a_connected_douyin_account() {
     let (state, app) = test_state().await;
-    let cookie = demo(&app, "zh").await;
+    let cookie = register_user(&state, &app, "林夏").await;
 
     let (status, _, body) = send(
         &app,
@@ -1391,7 +1448,7 @@ async fn chat_endpoints_reject_demo_account_with_hint() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("真实"));
+    assert!(body["error"].as_str().unwrap().contains("请先连接抖音账号"));
 
     let (status, _, body) = send(
         &app,
@@ -1402,7 +1459,7 @@ async fn chat_endpoints_reject_demo_account_with_hint() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("真实"));
+    assert!(body["error"].as_str().unwrap().contains("请先连接抖音账号"));
 
     let (status, _, body) = send(
         &app,
@@ -1420,7 +1477,7 @@ async fn chat_endpoints_reject_demo_account_with_hint() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("真实"));
+    assert!(body["error"].as_str().unwrap().contains("请先连接抖音账号"));
 
     // Validation failures are reported before touching Douyin.
     let (status, _, body) = send(
@@ -1439,8 +1496,8 @@ async fn chat_endpoints_reject_demo_account_with_hint() {
 
 #[tokio::test]
 async fn add_spark_persists_and_deduplicates_bound_conversation() {
-    let (_state, app) = test_state().await;
-    let cookie = demo(&app, "zh").await;
+    let (state, app) = test_state().await;
+    let cookie = register_connected_user(&state, &app, "林夏").await;
     let payload = json!({
         "name": "真实好友",
         "douyinId": "2000",
@@ -1513,4 +1570,32 @@ async fn non_api_routes_are_not_served() {
     let (status, _, body) = send(&app, get_req("/index.html", None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"], "接口不存在");
+}
+
+#[tokio::test]
+async fn error_messages_follow_accept_language() {
+    let (_state, app) = test_state().await;
+
+    let english_req = |path: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Unknown routes and unauthenticated requests are localized on request.
+    let (status, _, body) = send(&app, english_req("/api/nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "Endpoint not found");
+
+    let (status, _, body) = send(&app, english_req("/api/workspace")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "Please sign in first");
+
+    // Without the header the same error stays in Chinese.
+    let (status, _, body) = send(&app, get_req("/api/workspace", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "请先登录");
 }

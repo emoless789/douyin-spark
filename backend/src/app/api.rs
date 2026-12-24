@@ -4,7 +4,7 @@ use crate::middleware::auth::{
 };
 use crate::common::error::ApiError;
 use crate::domain::models::{
-    Delivery, DouyinAccount, METHODS, Schedule, Spark, TONES, User, WorkspaceView, message_at,
+    Delivery, DouyinAccount, Schedule, Spark, TONES, User, WorkspaceView, message_at,
 };
 use crate::domain::seed;
 use crate::app::state::AppState;
@@ -121,13 +121,6 @@ fn validate_password(password: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn normalize_locale(locale: Option<&str>) -> &'static str {
-    match locale {
-        Some("en") => "en",
-        _ => "zh",
-    }
-}
-
 fn clean_days(raw: &[u8]) -> Result<Vec<u8>, ApiError> {
     let mut days = raw.to_vec();
     days.sort_unstable();
@@ -198,8 +191,6 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "signer": signer.is_some(),
         "signer_bdms": signer.as_ref().map(|h| h.bdms.clone()),
-        "demo_connect": state.cfg.demo_connect,
-        "emailCodeRequired": crate::infrastructure::email::code_required(&state).await,
     }))
 }
 
@@ -261,9 +252,17 @@ async fn send_email_code(
             now + ttl_secs * 1000,
         )
         .await?;
-    crate::infrastructure::email::send_code(&settings, &email, &code)
-        .await
-        .map_err(ApiError::BadGateway)?;
+    let outcome = crate::infrastructure::email::send_code(&settings, &email, &code).await;
+    crate::infrastructure::email::record_attempt(
+        &state,
+        crate::infrastructure::email::PURPOSE_REGISTER,
+        &email,
+        &settings.provider,
+        &ip,
+        &outcome,
+    )
+    .await;
+    outcome.map_err(ApiError::BadGateway)?;
     Ok(Json(json!({ "ok": true, "expiresInSeconds": ttl_secs })))
 }
 
@@ -272,12 +271,6 @@ async fn send_email_code(
 struct LoginReq {
     email: String,
     password: String,
-}
-
-#[derive(Deserialize, Default)]
-struct DemoReq {
-    #[serde(default)]
-    locale: Option<String>,
 }
 
 async fn session_headers(state: &AppState, user_id: &str) -> Result<HeaderMap, ApiError> {
@@ -298,6 +291,12 @@ async fn register(
     let name = validate_name(&req.name)?;
     let email = validate_email(&req.email)?;
     validate_password(&req.password)?;
+    // Every account proves ownership of its address, so sign-up is closed
+    // while the code channel is switched off or unconfigured.
+    let settings = crate::infrastructure::email::load_settings(&state).await?;
+    if !settings.enabled {
+        return Err(ApiError::unavailable("邮箱验证码服务未开启，暂时无法注册"));
+    }
     enforce_rate(&state, "register_ip", &ip, 20, 600_000)?;
     enforce_rate(&state, "register_email", &email.to_lowercase(), 5, 600_000)?;
     let now = now_ms();
@@ -321,35 +320,33 @@ async fn register(
     };
     let user_id = format!("usr_{}", Uuid::new_v4().simple());
     let data = seed::empty_workspace(now);
-    if crate::infrastructure::email::code_required(&state).await {
-        let code = req.code.as_deref().map(str::trim).unwrap_or_default();
-        if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ApiError::bad_request("请输入 6 位邮箱验证码"));
+    let code = req.code.as_deref().map(str::trim).unwrap_or_default();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ApiError::bad_request("请输入 6 位邮箱验证码"));
+    }
+    let check = state
+        .db
+        .check_email_code(
+            &email.to_lowercase(),
+            crate::infrastructure::email::PURPOSE_REGISTER,
+            &crate::infrastructure::email::code_hash(&email.to_lowercase(), code),
+            now,
+        )
+        .await
+        .map_err(internal)?;
+    use crate::modules::admin::db::CodeCheck;
+    match check {
+        CodeCheck::Ok => {}
+        CodeCheck::Missing => return Err(ApiError::bad_request("请先获取邮箱验证码")),
+        CodeCheck::Expired => return Err(ApiError::bad_request("验证码已过期，请重新获取")),
+        CodeCheck::TooManyAttempts => {
+            return Err(ApiError::bad_request("错误次数过多，请重新获取验证码"));
         }
-        let check = state
-            .db
-            .check_email_code(
-                &email.to_lowercase(),
-                crate::infrastructure::email::PURPOSE_REGISTER,
-                &crate::infrastructure::email::code_hash(&email.to_lowercase(), code),
-                now,
-            )
-            .await
-            .map_err(internal)?;
-        use crate::modules::admin::db::CodeCheck;
-        match check {
-            CodeCheck::Ok => {}
-            CodeCheck::Missing => return Err(ApiError::bad_request("请先获取邮箱验证码")),
-            CodeCheck::Expired => return Err(ApiError::bad_request("验证码已过期，请重新获取")),
-            CodeCheck::TooManyAttempts => {
-                return Err(ApiError::bad_request("错误次数过多，请重新获取验证码"));
-            }
-            CodeCheck::Mismatch => return Err(ApiError::bad_request("验证码不正确")),
-        }
+        CodeCheck::Mismatch => return Err(ApiError::bad_request("验证码不正确")),
     }
     state
         .db
-        .create_user(&user_id, &name, &email, &hash, false, now, &data)
+        .create_user(&user_id, &name, &email, &hash, now, &data)
         .await?;
     let headers = session_headers(&state, &user_id).await?;
     Ok((
@@ -409,44 +406,6 @@ async fn login(
                 email: row.email,
             },
             data: row.data,
-        }),
-    ))
-}
-
-async fn demo_login(
-    State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    body: Option<Json<DemoReq>>,
-) -> Result<(StatusCode, HeaderMap, Json<WorkspaceView>), ApiError> {
-    if !state.cfg.demo_connect {
-        return Err(ApiError::Forbidden("演示模式已关闭".to_string()));
-    }
-    enforce_rate(&state, "demo_ip", &ip, 15, 600_000)?;
-    let locale = normalize_locale(
-        body.as_ref()
-            .and_then(|b| b.locale.as_deref()),
-    );
-    let now = now_ms();
-    // Keep the demo user table from growing forever.
-    let _ = state.db.delete_demo_users_before(now - 7 * 86_400_000).await;
-    let name = if locale == "en" { "Lin Xia" } else { "林夏" };
-    let email = format!("demo-{}@spark.local", &Uuid::new_v4().simple().to_string()[..12]);
-    let user_id = format!("usr_{}", Uuid::new_v4().simple());
-    let data = seed::demo_workspace(locale, now);
-    state
-        .db
-        .create_user(&user_id, name, &email, "!", true, now, &data)
-        .await?;
-    let headers = session_headers(&state, &user_id).await?;
-    Ok((
-        StatusCode::CREATED,
-        headers,
-        Json(WorkspaceView {
-            user: User {
-                name: name.to_string(),
-                email,
-            },
-            data,
         }),
     ))
 }
@@ -832,10 +791,9 @@ async fn send_now(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    let account = ws
-        .douyin
-        .clone()
-        .ok_or_else(|| ApiError::bad_request("请先连接抖音账号"))?;
+    if ws.douyin.is_none() {
+        return Err(ApiError::bad_request("请先连接抖音账号"));
+    }
     let schedule = ws
         .schedules
         .iter()
@@ -861,7 +819,7 @@ async fn send_now(
 
     let send_result = state
         .douyin
-        .send_message(&user.id, account.is_demo, &spark, &message)
+        .send_message(&user.id, &spark, &message)
         .await;
     let (status, error): (&str, Option<String>) = match send_result {
         Ok(()) => ("sent", None),
@@ -915,10 +873,9 @@ async fn retry_delivery(
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    let account = ws
-        .douyin
-        .clone()
-        .ok_or_else(|| ApiError::bad_request("请先连接抖音账号"))?;
+    if ws.douyin.is_none() {
+        return Err(ApiError::bad_request("请先连接抖音账号"));
+    }
     let delivery = ws
         .history
         .iter()
@@ -937,7 +894,7 @@ async fn retry_delivery(
 
     let send_result = state
         .douyin
-        .send_message(&user.id, account.is_demo, &spark, &delivery.message)
+        .send_message(&user.id, &spark, &delivery.message)
         .await;
     let (status, error): (&str, Option<String>) = match send_result {
         Ok(()) => ("sent", None),
@@ -977,59 +934,6 @@ async fn retry_delivery(
 // ---------------------------------------------------------------------------
 // Douyin connect
 // ---------------------------------------------------------------------------
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct DemoConnectReq {
-    #[serde(default)]
-    method: Option<String>,
-    #[serde(default)]
-    nickname: Option<String>,
-}
-
-async fn douyin_demo_connect(
-    State(state): State<AppState>,
-    user: AuthUser,
-    body: Option<Json<DemoConnectReq>>,
-) -> Result<Json<WorkspaceView>, ApiError> {
-    if !state.cfg.demo_connect {
-        return Err(ApiError::Forbidden("演示连接已关闭".to_string()));
-    }
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let method = req.method.unwrap_or_else(|| "qr".to_string());
-    if !METHODS.contains(&method.as_str()) {
-        return Err(ApiError::bad_request("登录方式无效"));
-    }
-    let nickname = req
-        .nickname
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| seed::demo_nickname("zh").to_string());
-    if nickname.chars().count() > 40 {
-        return Err(ApiError::bad_request("昵称太长"));
-    }
-    let account = DouyinAccount {
-        nickname,
-        douyin_id: "dy_0827_XW".to_string(),
-        method,
-        connected_at: now_ms(),
-        is_demo: true,
-        avatar: None,
-    };
-    state
-        .db
-        .delete_douyin_session(&user.id)
-        .await
-        .map_err(internal)?;
-    state.douyin.cancel_qr(&user.id);
-    state.db.mutate_workspace(&user.id, |ws| {
-        ws.douyin = Some(account.clone());
-        Ok(())
-    }).await?;
-    view_for_user(&state, &user.id).await.map(Json)
-}
 
 async fn douyin_qr_start(
     State(state): State<AppState>,
@@ -1178,11 +1082,11 @@ async fn douyin_chats(
     Query(query): Query<ChatsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     enforce_rate(&state, "douyin_chats_user", &user.id, 60, 300_000)?;
-    let account = load_connected_account(&state, &user.id).await?;
+    load_connected_account(&state, &user.id).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 300);
     let chats = state
         .douyin
-        .list_chats(&user.id, account.is_demo, limit)
+        .list_chats(&user.id, limit)
         .await?;
     Ok(Json(json!({ "chats": chats })))
 }
@@ -1221,12 +1125,11 @@ async fn douyin_chat_messages(
             .map_err(|_| ApiError::bad_request("翻页游标无效"))?
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
-    let account = load_connected_account(&state, &user.id).await?;
+    load_connected_account(&state, &user.id).await?;
     let page = state
         .douyin
         .chat_messages(
             &user.id,
-            account.is_demo,
             &conv.id,
             conv.conv_type,
             conv.short_id,
@@ -1267,12 +1170,11 @@ async fn douyin_chat_read(
     if read_index == 0 {
         return Err(ApiError::bad_request("已读位置无效"));
     }
-    let account = load_connected_account(&state, &user.id).await?;
+    load_connected_account(&state, &user.id).await?;
     state
         .douyin
         .mark_chat_read(
             &user.id,
-            account.is_demo,
             &conv.id,
             conv.conv_type,
             conv.short_id,
@@ -1346,9 +1248,10 @@ async fn same_origin_guard(
                 })
             });
         if !allowlisted && !same_host {
+            let message = crate::common::locale::localize("请求来源不被允许");
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": "请求来源不被允许" })),
+                Json(json!({ "error": message })),
             )
                 .into_response();
         }
@@ -1388,7 +1291,6 @@ pub fn app(state: AppState) -> Router {
         .route("/auth/register", post(register))
         .route("/auth/email-code", post(send_email_code))
         .route("/auth/login", post(login))
-        .route("/auth/demo", post(demo_login))
         .route("/auth/logout", post(logout))
         .route("/auth/password", post(change_password))
         .route("/auth/account", delete(delete_account))
@@ -1400,7 +1302,6 @@ pub fn app(state: AppState) -> Router {
         .route("/schedules/{id}/toggle", post(toggle_schedule))
         .route("/schedules/{id}/send", post(send_now))
         .route("/deliveries/{id}/retry", post(retry_delivery))
-        .route("/douyin/demo-connect", post(douyin_demo_connect))
         .route("/douyin/qr", post(douyin_qr_start).delete(douyin_qr_cancel))
         .route("/douyin/qr/status", get(douyin_qr_status))
         .route("/douyin/qr/image", get(douyin_qr_image))
@@ -1441,9 +1342,11 @@ pub fn app(state: AppState) -> Router {
         .fallback(api_not_found)
         .layer(cors)
         .layer(middleware::from_fn(http_trace))
+        .layer(middleware::from_fn(crate::common::locale::locale_scope))
         .with_state(state)
 }
 
 async fn api_not_found() -> (StatusCode, Json<Value>) {
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "接口不存在" })))
+    let message = crate::common::locale::localize("接口不存在");
+    (StatusCode::NOT_FOUND, Json(json!({ "error": message })))
 }

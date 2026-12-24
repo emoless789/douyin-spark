@@ -21,7 +21,7 @@ export function RadixSwitch({
       <SwitchPrimitive.Thumb
         data-slot="switch-thumb"
         className={cn(
-          'pointer-events-none block size-3.5 rounded-full bg-white shadow-sm transition-[transform,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] data-[state=checked]:bg-background',
+          'pointer-events-none block size-3.5 rounded-full bg-white shadow-sm transition-[translate,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] data-[state=checked]:bg-background',
           'data-[state=checked]:translate-x-[15px] data-[state=unchecked]:translate-x-px',
         )}
       />

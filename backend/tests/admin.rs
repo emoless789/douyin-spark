@@ -4,9 +4,11 @@ use axum::extract::State as AxState;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::routing::post;
 use douyin_fire_backend::modules::admin::config::AdminCreds;
+use douyin_fire_backend::domain::models::DouyinAccount;
 use douyin_fire_backend::app::api;
 use douyin_fire_backend::middleware::auth::hash_password;
 use douyin_fire_backend::config::Config;
+use douyin_fire_backend::infrastructure::email::{EmailSettings, PURPOSE_REGISTER, PURPOSE_TEST, SETTINGS_KEY, code_hash};
 use douyin_fire_backend::infrastructure::db::Db;
 use douyin_fire_backend::app::state::AppState;
 use http_body_util::BodyExt;
@@ -32,7 +34,6 @@ fn test_cfg() -> Config {
         ],
         cookie_secure: false,
         device_path: std::env::temp_dir().join(format!("spark-admin-device-{}.json", Uuid::new_v4())),
-        demo_connect: true,
         scheduler_enabled: false,
         scheduler_interval_secs: 15,
         session_ttl_secs: 3600,
@@ -114,13 +115,34 @@ async fn admin_login(app: &Router) -> String {
     cookie_from(&headers).expect("admin session cookie")
 }
 
-async fn register_user(app: &Router, email: &str) -> String {
+/// Sign-up needs a verified code. This switches the channel on and seeds a
+/// known code for the address, so the helper registers without a mail provider.
+async fn register_user(state: &AppState, app: &Router, email: &str) -> String {
+    let settings = EmailSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    state
+        .db
+        .put_setting(SETTINGS_KEY, &serde_json::to_string(&settings).unwrap())
+        .await
+        .expect("enable email codes");
+    let lower = email.to_lowercase();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    state
+        .db
+        .save_email_code(&lower, PURPOSE_REGISTER, &code_hash(&lower, "123456"), now, now + 600_000)
+        .await
+        .expect("seed code");
     let (status, headers, _) = send(
         app,
         json_req(
             "POST",
             "/api/auth/register",
-            json!({ "name": "测试用户", "email": email, "password": "secret123" }),
+            json!({ "name": "测试用户", "email": email, "password": "secret123", "code": "123456" }),
             None,
         ),
     )
@@ -137,7 +159,7 @@ async fn user_id_by_search(app: &Router, admin: &str, q: &str) -> String {
 
 #[tokio::test]
 async fn admin_console_is_gated_and_separate_from_users() {
-    let (_state, app) = state_with_admin().await;
+    let (state, app) = state_with_admin().await;
 
     let (status, _, _) = send(&app, get_req("/api/admin/me", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -159,7 +181,7 @@ async fn admin_console_is_gated_and_separate_from_users() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["username"], ADMIN_USER);
 
-    let user = register_user(&app, "gate@example.com").await;
+    let user = register_user(&state, &app, "gate@example.com").await;
     let (status, _, _) = send(&app, get_req("/api/admin/overview", Some(&user))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "a user session must not reach the admin API");
     let (status, _, _) = send(&app, get_req("/api/admin/overview", Some(&admin))).await;
@@ -168,21 +190,34 @@ async fn admin_console_is_gated_and_separate_from_users() {
 
 #[tokio::test]
 async fn sends_are_mirrored_and_counted_for_the_console() {
-    let (_state, app) = state_with_admin().await;
-    let user = register_user(&app, "sender@example.com").await;
+    let (state, app) = state_with_admin().await;
+    let user = register_user(&state, &app, "sender@example.com").await;
+    // Friends are bound to a real Douyin conversation, so the account needs a
+    // connection record. It has no session, so sends cannot succeed.
+    let user_id = state
+        .db
+        .find_user_by_email("sender@example.com")
+        .await
+        .unwrap()
+        .expect("registered user")
+        .id;
+    state
+        .db
+        .attach_real_account(
+            &user_id,
+            DouyinAccount {
+                nickname: "统计号".to_string(),
+                douyin_id: "dy_stat_acct".to_string(),
+                method: "qr".to_string(),
+                connected_at: 0,
+                avatar: None,
+            },
+        )
+        .await
+        .unwrap();
 
-    let (status, _, _) = send(
-        &app,
-        json_req(
-            "POST",
-            "/api/douyin/demo-connect",
-            json!({ "method": "password", "nickname": "统计号" }),
-            Some(&user),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
+    // A friend and a plan. With no Douyin session the send cannot succeed, so
+    // it is recorded as a failure; the console must count it as one.
     let (status, _, ws) = send(
         &app,
         json_req(
@@ -201,7 +236,7 @@ async fn sends_are_mirrored_and_counted_for_the_console() {
         ),
     )
     .await;
-    assert!(status.is_success(), "add spark failed: {status}");
+    assert!(status.is_success(), "add spark failed: {status} body={ws}");
     let schedule_id = ws["schedules"][0]["id"].as_str().expect("schedule id").to_string();
 
     let (status, _, _) = send(
@@ -215,8 +250,9 @@ async fn sends_are_mirrored_and_counted_for_the_console() {
     let (status, _, overview) = send(&app, get_req("/api/admin/overview", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview["today"]["sends"], 1);
-    assert_eq!(overview["today"]["sent"], 1);
-    assert_eq!(overview["today"]["successRate"].as_f64(), Some(1.0));
+    assert_eq!(overview["today"]["sent"], 0);
+    assert_eq!(overview["today"]["failed"], 1);
+    assert_eq!(overview["today"]["successRate"].as_f64(), Some(0.0));
     assert_eq!(overview["sparks"], 1);
     assert_eq!(overview["schedules"]["total"], 1);
     assert_eq!(overview["schedules"]["enabled"], 1);
@@ -228,28 +264,29 @@ async fn sends_are_mirrored_and_counted_for_the_console() {
     assert_eq!(list["total"], 1);
     let row = &list["items"][0];
     assert_eq!(row["douyin"]["nickname"], "统计号");
-    assert_eq!(row["hasCookies"], false, "demo connection stores no cookies");
-    assert_eq!(row["today"]["sent"], 1);
+    assert_eq!(row["hasCookies"], false);
+    assert_eq!(row["today"]["failed"], 1);
     assert_eq!(row["sparkCount"], 1);
 
     let id = row["id"].as_str().unwrap().to_string();
     let (status, _, detail) = send(&app, get_req(&format!("/api/admin/users/{id}"), Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["deliveries"].as_array().map(Vec::len), Some(1));
-    assert_eq!(detail["stats"]["today"]["sent"], 1);
+    assert_eq!(detail["stats"]["today"]["failed"], 1);
     assert!(detail.get("cookies").is_none(), "cookies must never be exposed");
 
     let (status, _, daily) = send(&app, get_req("/api/admin/stats/daily?days=7", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
     let series = daily["series"].as_array().unwrap();
     assert_eq!(series.len(), 7);
-    assert_eq!(series.last().unwrap()["sent"], 1);
+    assert_eq!(series.last().unwrap()["failed"], 1);
+    assert_eq!(series.last().unwrap()["sent"], 0);
 }
 
 #[tokio::test]
 async fn disabling_and_resetting_a_user_is_enforced_and_audited() {
-    let (_state, app) = state_with_admin().await;
-    let user_cookie = register_user(&app, "frozen@example.com").await;
+    let (state, app) = state_with_admin().await;
+    let user_cookie = register_user(&state, &app, "frozen@example.com").await;
     let admin = admin_login(&app).await;
     let id = user_id_by_search(&app, &admin, "frozen").await;
 
@@ -358,7 +395,6 @@ async fn email_code_gates_registration_through_the_configured_provider() {
 
     let settings = json!({
         "enabled": true,
-        "requireCode": true,
         "provider": "http",
         "codeTtlMinutes": 10,
         "subject": "验证码",
@@ -377,9 +413,6 @@ async fn email_code_gates_registration_through_the_configured_provider() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(saved["http"]["headers"]["Authorization"], "••••••••", "secrets are masked");
-
-    let (_, _, health) = send(&app, get_req("/api/health", None)).await;
-    assert_eq!(health["emailCodeRequired"], true);
 
     let register_body = |code: Option<&str>| {
         let mut body = json!({ "name": "新用户", "email": "new@example.com", "password": "secret123" });
@@ -446,4 +479,82 @@ async fn email_code_gates_registration_through_the_configured_provider() {
     assert_eq!(status, StatusCode::OK);
     let last_to = sent.0.lock().unwrap().last().unwrap().0["to"].clone();
     assert_eq!(last_to, "ops@example.com");
+
+    // Every attempt lands in the send log, newest first, without the code.
+    let (status, _, logs) = send(&app, get_req("/api/admin/email-logs", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logs["total"], 3, "two registration codes and one test send");
+    let newest = &logs["items"][0];
+    assert_eq!(newest["purpose"], PURPOSE_TEST);
+    assert_eq!(newest["recipient"], "ops@example.com");
+    assert_eq!(newest["status"], "sent");
+    assert!(newest["error"].is_null());
+    let older = &logs["items"][1];
+    assert_eq!(older["purpose"], PURPOSE_REGISTER);
+    assert_eq!(older["recipient"], "other@example.com");
+    assert_eq!(older["provider"], "http");
+    let (status, _, failed) = send(&app, get_req("/api/admin/email-logs?status=failed", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed["total"], 0);
+
+    // Switching sending off closes sign-up, since every account must verify.
+    let mut off = settings.clone();
+    off["enabled"] = json!(false);
+    let (status, _, _) = send(
+        &app,
+        json_req("PUT", "/api/admin/email-settings", off, Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&app, register_body(Some("000000"))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "no sending, no sign-up");
+}
+
+#[tokio::test]
+async fn failed_sends_are_logged_with_the_provider_error() {
+    let (_state, app) = state_with_admin().await;
+    let admin = admin_login(&app).await;
+
+    // Nothing listens on port 9, so every send fails at the transport layer.
+    let settings = json!({
+        "enabled": true,
+        "provider": "http",
+        "codeTtlMinutes": 10,
+        "subject": "验证码",
+        "http": {
+            "method": "POST",
+            "url": "http://127.0.0.1:9/send",
+            "headers": { "Content-Type": "application/json" },
+            "body": "{\"to\":\"{{to}}\",\"code\":\"{{code}}\"}"
+        },
+        "smtp": { "host": "", "port": 465, "tls": "tls", "username": "", "password": "", "from": "" }
+    });
+    let (status, _, _) = send(
+        &app,
+        json_req("PUT", "/api/admin/email-settings", settings, Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &app,
+        json_req("POST", "/api/admin/email-settings/test", json!({ "to": "down@example.com" }), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    let (status, _, failed) = send(&app, get_req("/api/admin/email-logs?status=failed", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed["total"], 1);
+    let row = &failed["items"][0];
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["purpose"], PURPOSE_TEST);
+    assert_eq!(row["recipient"], "down@example.com");
+    assert!(row["error"].as_str().unwrap_or_default().contains("请求邮件接口失败"));
+
+    let (status, _, sent_only) = send(&app, get_req("/api/admin/email-logs?status=sent", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent_only["total"], 0);
+    let (_, _, everything) = send(&app, get_req("/api/admin/email-logs", Some(&admin))).await;
+    assert_eq!(everything["total"], 1);
 }

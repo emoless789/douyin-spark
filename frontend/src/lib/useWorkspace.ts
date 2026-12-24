@@ -200,7 +200,7 @@ export function useWorkspace(
     [commit],
   )
 
-  /** The backend has already persisted the new account (QR / password / demo). */
+  /** The backend has already persisted the new account (QR or password login). */
   const connectDouyin = useCallback(
     (account: DouyinAccount) => {
       void account

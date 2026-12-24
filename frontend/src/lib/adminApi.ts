@@ -1,4 +1,5 @@
 import { http } from './api'
+import type { Locale } from './i18n'
 
 export interface Counts {
   sends: number
@@ -48,7 +49,6 @@ export interface AdminDouyin {
   douyinId: string
   method: string
   connectedAt: number
-  isDemo: boolean
   avatar?: string | null
 }
 
@@ -56,7 +56,6 @@ export interface UserRow {
   id: string
   name: string
   email: string
-  isDemo: boolean
   disabled: boolean
   createdAt: number
   lastLoginAt: number | null
@@ -110,8 +109,7 @@ export interface UserDetail {
     id: string
     name: string
     email: string
-    isDemo: boolean
-    disabled: boolean
+      disabled: boolean
     createdAt: number
     lastLoginAt: number | null
     hasCookies: boolean
@@ -125,7 +123,6 @@ export interface UserDetail {
 
 export interface EmailSettings {
   enabled: boolean
-  requireCode: boolean
   provider: 'http' | 'smtp'
   codeTtlMinutes: number
   subject: string
@@ -161,6 +158,25 @@ export interface AuditPage {
   pageSize: number
 }
 
+/** One verification-code send attempt. `ip` is empty for admin test sends. */
+export interface EmailLogItem {
+  id: number
+  at: number
+  purpose: 'register' | 'test' | string
+  recipient: string
+  provider: 'http' | 'smtp' | string
+  status: 'sent' | 'failed' | string
+  error: string | null
+  ip: string
+}
+
+export interface EmailLogPage {
+  items: EmailLogItem[]
+  total: number
+  page: number
+  pageSize: number
+}
+
 const get = <T,>(url: string, params?: Record<string, unknown>) =>
   http.get<T>(url, { params }).then((response) => response.data)
 const post = <T,>(url: string, body?: unknown) =>
@@ -177,8 +193,19 @@ export const adminApi = {
   overview: () => get<AdminOverview>('/admin/overview'),
   daily: (days: number) => get<DailyStats>('/admin/stats/daily', { days }),
 
-  users: (params: { q?: string; scope: 'real' | 'all'; page: number; pageSize: number }) =>
-    get<UserPage>('/admin/users', params),
+  users: (params: {
+    q?: string
+    /** Only users with a connected Douyin account. */
+    douyin?: boolean
+    page: number
+    pageSize: number
+  }) =>
+    get<UserPage>('/admin/users', {
+      q: params.q,
+      douyin: params.douyin ? '1' : undefined,
+      page: params.page,
+      pageSize: params.pageSize,
+    }),
   userDetail: (id: string) => get<UserDetail>(`/admin/users/${encodeURIComponent(id)}`),
   setDisabled: (id: string, disabled: boolean) =>
     post<{ ok: boolean }>(`/admin/users/${encodeURIComponent(id)}/disabled`, { disabled }),
@@ -200,14 +227,20 @@ export const adminApi = {
   saveEmailSettings: (settings: EmailSettings) =>
     put<EmailSettings>('/admin/email-settings', settings),
   testEmail: (to: string) => post<{ ok: boolean }>('/admin/email-settings/test', { to }),
+  emailLogs: (params: { status: 'all' | 'sent' | 'failed'; page: number; pageSize: number }) =>
+    get<EmailLogPage>('/admin/email-logs', {
+      status: params.status === 'all' ? undefined : params.status,
+      page: params.page,
+      pageSize: params.pageSize,
+    }),
 
   audit: (page: number, pageSize = 50) => get<AuditPage>('/admin/audit', { page, pageSize }),
 }
 
 /** Formats a UTC-ms timestamp in the browser's local time. */
-export function fmtTime(ms: number | null | undefined): string {
+export function fmtTime(ms: number | null | undefined, locale: Locale): string {
   if (!ms) return '—'
-  return new Date(ms).toLocaleString('zh-CN', {
+  return new Date(ms).toLocaleString(intlLocale(locale), {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -217,9 +250,13 @@ export function fmtTime(ms: number | null | undefined): string {
   })
 }
 
-export function fmtDate(ms: number | null | undefined): string {
+export function fmtDate(ms: number | null | undefined, locale: Locale): string {
   if (!ms) return '—'
-  return new Date(ms).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+  return new Date(ms).toLocaleDateString(intlLocale(locale), { year: 'numeric', month: '2-digit', day: '2-digit' })
+}
+
+function intlLocale(locale: Locale): string {
+  return locale === 'en' ? 'en-US' : 'zh-CN'
 }
 
 export function fmtRate(rate: number | null | undefined): string {

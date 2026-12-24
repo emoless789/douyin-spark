@@ -119,6 +119,28 @@ impl Signer {
         Ok(health)
     }
 
+    /// Checks that the sidecar accepts our token without signing anything.
+    /// The auth gate runs before any route, and the empty body then fails
+    /// field validation, so 401/403 means the token is wrong and any other
+    /// non-5xx answer means it was accepted.
+    pub async fn verify_token(&self) -> Result<()> {
+        let url = format!("{}/passport/check_qrconnect", self.base);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(&json!({})))
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+            .with_context(|| format!("signer not reachable at {url}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            bail!("signer rejected the token (http {status}); signer.token must match the sidecar's token");
+        }
+        if status.is_server_error() {
+            bail!("signer token check returned http {status}");
+        }
+        Ok(())
+    }
+
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let url = format!("{}{}", self.base, path);
         let resp = self

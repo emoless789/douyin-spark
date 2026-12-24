@@ -32,8 +32,6 @@ pub struct ServerSection {
     pub cors_origins: Option<Vec<String>>,
     /// Adds the `Secure` flag to the session cookie (for HTTPS deployments).
     pub cookie_secure: Option<bool>,
-    /// Allows the simulated Douyin connection and demo login endpoints.
-    pub demo_connect: Option<bool>,
     /// Login session lifetime in days.
     pub session_ttl_days: Option<i64>,
 }
@@ -130,8 +128,6 @@ pub struct Config {
     pub cors_origins: Vec<String>,
     pub cookie_secure: bool,
     pub device_path: PathBuf,
-    /// Allows `POST /api/douyin/demo-connect` (simulated Douyin connection).
-    pub demo_connect: bool,
     pub scheduler_enabled: bool,
     pub scheduler_interval_secs: u64,
     pub session_ttl_secs: i64,
@@ -224,7 +220,6 @@ impl Config {
                 .clone()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| default_data_dir().join("device.json")),
-            demo_connect: file.server.demo_connect.unwrap_or(true),
             scheduler_enabled: file.scheduler.enabled.unwrap_or(true),
             scheduler_interval_secs: file.scheduler.interval_secs.filter(|v| *v >= 1).unwrap_or(15),
             session_ttl_secs: session_ttl_days * 86_400,
@@ -273,7 +268,6 @@ mod tests {
         assert_eq!(cfg.bind_addr, "127.0.0.1:8787");
         assert_eq!(cfg.signer_url, "http://127.0.0.1:8790");
         assert!(cfg.signer_token.is_none());
-        assert!(cfg.demo_connect);
         assert!(!cfg.cookie_secure);
         assert_eq!(cfg.scheduler_interval_secs, 15);
         assert_eq!(cfg.session_ttl_secs, 30 * 86_400);
@@ -282,7 +276,7 @@ mod tests {
     #[test]
     fn every_section_is_read_from_the_file() {
         let file = parse(
-            "server:\n  bind: \"0.0.0.0:9000\"\n  cors_origins: [\"https://a.example\"]\n  cookie_secure: true\n  demo_connect: false\n  session_ttl_days: 7\n\
+            "server:\n  bind: \"0.0.0.0:9000\"\n  cors_origins: [\"https://a.example\"]\n  cookie_secure: true\n  session_ttl_days: 7\n\
              database:\n  url: \"postgres://x\"\n\
              douyin:\n  web_base: \"https://web.example/\"\n  imapi_base: \"https://im.example\"\n\
              signer:\n  url: \"http://sig:9999/\"\n  token: \" secret \"\n\
@@ -293,7 +287,6 @@ mod tests {
         assert_eq!(cfg.bind_addr, "0.0.0.0:9000");
         assert_eq!(cfg.cors_origins, vec!["https://a.example".to_string()]);
         assert!(cfg.cookie_secure);
-        assert!(!cfg.demo_connect);
         assert_eq!(cfg.session_ttl_secs, 7 * 86_400);
         assert_eq!(cfg.douyin_web_base, "https://web.example");
         assert_eq!(cfg.douyin_imapi_base, "https://im.example");

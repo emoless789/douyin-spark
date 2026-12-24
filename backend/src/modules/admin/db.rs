@@ -13,7 +13,7 @@ pub struct SendCounts {
     pub failed: i64,
 }
 
-/// Whole-platform totals over non-demo accounts.
+/// Whole-platform totals over all accounts.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Totals {
     pub users: i64,
@@ -35,13 +35,12 @@ pub enum CodeCheck {
 
 pub const MAX_CODE_ATTEMPTS: i32 = 5;
 
-/// `(id, name, email, is_demo, disabled, created_at, last_login_at, state_json,
+/// `(id, name, email, disabled, created_at, last_login_at, state_json,
 /// has_cookies, today_total, today_sent, today_failed)`
 pub type UserListRow = (
     String,
     String,
     String,
-    bool,
     bool,
     i64,
     Option<i64>,
@@ -54,6 +53,9 @@ pub type UserListRow = (
 
 /// `(id, created_at, actor, action, target, detail)`
 pub type AuditRow = (i64, i64, String, String, String, String);
+
+/// `(id, created_at, purpose, recipient, provider, status, error, ip)`
+pub type EmailLogRow = (i64, i64, String, String, String, String, Option<String>, String);
 
 /// Escapes LIKE wildcards so user input is matched literally.
 pub fn like_pattern(raw: &str) -> String {
@@ -159,6 +161,60 @@ impl Db {
         Ok((rows, total))
     }
 
+    /// Records one verification-code send attempt.
+    pub async fn append_email_log(
+        &self,
+        now: i64,
+        purpose: &str,
+        recipient: &str,
+        provider: &str,
+        status: &str,
+        error: Option<&str>,
+        ip: &str,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO email_send_log (created_at, purpose, recipient, provider, status, error, ip)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(now)
+        .bind(purpose)
+        .bind(recipient)
+        .bind(provider)
+        .bind(status)
+        .bind(error)
+        .bind(ip)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Newest-first page of send attempts. `status` of `None` returns every row.
+    pub async fn list_email_logs(
+        &self,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> sqlx::Result<(Vec<EmailLogRow>, i64)> {
+        let rows: Vec<EmailLogRow> = sqlx::query_as(
+            "SELECT id, created_at, purpose, recipient, provider, status, error, ip
+             FROM email_send_log
+             WHERE ($1::text IS NULL OR status = $1)
+             ORDER BY id DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(status)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM email_send_log WHERE ($1::text IS NULL OR status = $1)",
+        )
+        .bind(status)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((rows, total))
+    }
+
     pub async fn get_setting(&self, key: &str) -> sqlx::Result<Option<String>> {
         sqlx::query_scalar("SELECT value_json FROM app_settings WHERE key = $1")
             .bind(key)
@@ -257,11 +313,10 @@ impl Db {
         Ok(())
     }
 
-    /// Send-attempt counts in `[from, to)`. `exclude_demo` drops demo accounts.
+    /// Send-attempt counts in `[from, to)`.
     pub async fn send_counts(
         &self,
         user_id: Option<&str>,
-        exclude_demo: bool,
         from: i64,
         to: i64,
     ) -> sqlx::Result<SendCounts> {
@@ -271,13 +326,11 @@ impl Db {
                     COUNT(*) FILTER (WHERE d.status = 'failed')
              FROM deliveries d LEFT JOIN users u ON u.id = d.user_id
              WHERE d.sent_at >= $1 AND d.sent_at < $2
-               AND ($3::text IS NULL OR d.user_id = $3)
-               AND (NOT $4::bool OR NOT COALESCE(u.is_demo, FALSE))",
+               AND ($3::text IS NULL OR d.user_id = $3)",
         )
         .bind(from)
         .bind(to)
         .bind(user_id)
-        .bind(exclude_demo)
         .fetch_one(&self.pool)
         .await?;
         Ok(SendCounts { total, sent, failed })
@@ -293,7 +346,7 @@ impl Db {
                         COALESCE(SUM(jsonb_array_length(state_json->'schedules')), 0)::bigint,
                         COALESCE(SUM((SELECT COUNT(*) FROM jsonb_array_elements(state_json->'schedules') s
                                       WHERE (s->>'enabled')::boolean)), 0)::bigint
-                 FROM users WHERE NOT is_demo",
+                 FROM users",
             )
             .fetch_one(&self.pool)
             .await?;
@@ -331,7 +384,7 @@ impl Db {
                     COUNT(*) FILTER (WHERE d.status = 'sent'),
                     COUNT(*) FILTER (WHERE d.status = 'failed')
              FROM deliveries d LEFT JOIN users u ON u.id = d.user_id
-             WHERE d.sent_at >= $2 AND NOT COALESCE(u.is_demo, FALSE)
+             WHERE d.sent_at >= $2
              GROUP BY 1 ORDER BY 1",
         )
         .bind(offset_ms)
@@ -352,11 +405,12 @@ impl Db {
         .await
     }
 
-    /// Paged user list with today's send counts, newest first.
+    /// Paged user list with today's send counts, newest first. `douyin_only` keeps
+    /// only users with a Douyin account connected.
     pub async fn list_users_admin(
         &self,
-        include_demo: bool,
         q: Option<&str>,
+        douyin_only: bool,
         today_from: i64,
         today_to: i64,
         limit: i64,
@@ -364,7 +418,7 @@ impl Db {
     ) -> sqlx::Result<(Vec<UserListRow>, i64)> {
         let pattern = q.map(like_pattern);
         let rows: Vec<UserListRow> = sqlx::query_as(
-            "SELECT u.id, u.name, u.email, u.is_demo, u.disabled, u.created_at, u.last_login_at,
+            "SELECT u.id, u.name, u.email, u.disabled, u.created_at, u.last_login_at,
                     u.state_json::text,
                     EXISTS (SELECT 1 FROM douyin_sessions ds WHERE ds.user_id = u.id),
                     COALESCE(t.total, 0), COALESCE(t.sent, 0), COALESCE(t.failed, 0)
@@ -375,30 +429,30 @@ impl Db {
                       COUNT(*) FILTER (WHERE status = 'failed') AS failed
                FROM deliveries WHERE sent_at >= $1 AND sent_at < $2 GROUP BY user_id
              ) t ON t.user_id = u.id
-             WHERE ($3::bool OR NOT u.is_demo)
-               AND ($4::text IS NULL OR u.name ILIKE $4 ESCAPE '\\' OR u.email ILIKE $4 ESCAPE '\\'
-                    OR (u.state_json->'douyin'->>'nickname') ILIKE $4 ESCAPE '\\'
-                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $4 ESCAPE '\\')
+             WHERE ($3::text IS NULL OR u.name ILIKE $3 ESCAPE '\\' OR u.email ILIKE $3 ESCAPE '\\'
+                    OR (u.state_json->'douyin'->>'nickname') ILIKE $3 ESCAPE '\\'
+                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $3 ESCAPE '\\')
+               AND (NOT $6::bool OR jsonb_typeof(u.state_json->'douyin') = 'object')
              ORDER BY u.created_at DESC
-             LIMIT $5 OFFSET $6",
+             LIMIT $4 OFFSET $5",
         )
         .bind(today_from)
         .bind(today_to)
-        .bind(include_demo)
         .bind(pattern.as_deref())
         .bind(limit)
         .bind(offset)
+        .bind(douyin_only)
         .fetch_all(&self.pool)
         .await?;
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM users u
-             WHERE ($1::bool OR NOT u.is_demo)
-               AND ($2::text IS NULL OR u.name ILIKE $2 ESCAPE '\\' OR u.email ILIKE $2 ESCAPE '\\'
-                    OR (u.state_json->'douyin'->>'nickname') ILIKE $2 ESCAPE '\\'
-                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $2 ESCAPE '\\')",
+             WHERE ($1::text IS NULL OR u.name ILIKE $1 ESCAPE '\\' OR u.email ILIKE $1 ESCAPE '\\'
+                    OR (u.state_json->'douyin'->>'nickname') ILIKE $1 ESCAPE '\\'
+                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $1 ESCAPE '\\')
+               AND (NOT $2::bool OR jsonb_typeof(u.state_json->'douyin') = 'object')",
         )
-        .bind(include_demo)
         .bind(pattern.as_deref())
+        .bind(douyin_only)
         .fetch_one(&self.pool)
         .await?;
         Ok((rows, total))
@@ -412,13 +466,13 @@ impl Db {
         Ok(flag.unwrap_or(false))
     }
 
-    /// `(id, name, email, is_demo, disabled, created_at, last_login_at, state_json, has_cookies)`
+    /// `(id, name, email, disabled, created_at, last_login_at, state_json, has_cookies)`
     pub async fn user_admin_row(
         &self,
         user_id: &str,
-    ) -> sqlx::Result<Option<(String, String, String, bool, bool, i64, Option<i64>, String, bool)>> {
+    ) -> sqlx::Result<Option<(String, String, String, bool, i64, Option<i64>, String, bool)>> {
         sqlx::query_as(
-            "SELECT id, name, email, is_demo, disabled, created_at, last_login_at, state_json::text,
+            "SELECT id, name, email, disabled, created_at, last_login_at, state_json::text,
                     EXISTS (SELECT 1 FROM douyin_sessions ds WHERE ds.user_id = users.id)
              FROM users WHERE id = $1",
         )

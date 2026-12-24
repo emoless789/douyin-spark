@@ -38,7 +38,6 @@ struct Due {
     message: String,
     slot: i64,
     spark: Spark,
-    is_demo: bool,
 }
 
 /// Processes every schedule occurrence that falls in `(since, now]`.
@@ -58,15 +57,15 @@ pub async fn tick(state: &AppState, since: i64, now: i64) {
         let Some(ws) = state.db.load_workspace(&user_id).await.ok().flatten() else {
             continue;
         };
-        let Some(account) = ws.douyin.clone() else {
+        if ws.douyin.is_none() {
             continue;
-        };
-        let due = collect_due(&ws, since, now, account.is_demo);
+        }
+        let due = collect_due(&ws, since, now);
 
         for item in due {
             let send_result = state
                 .douyin
-                .send_message(&user_id, item.is_demo, &item.spark, &item.message)
+                .send_message(&user_id, &item.spark, &item.message)
                 .await;
             if let Err(err) = &send_result {
                 warn!(
@@ -137,16 +136,16 @@ async fn sync_friends_if_due(state: &AppState, user_id: &str, now: i64) {
     let Some(ws) = state.db.load_workspace(user_id).await.ok().flatten() else {
         return;
     };
-    let Some(account) = ws.douyin.as_ref() else {
+    if ws.douyin.is_none() {
         return;
-    };
-    if account.is_demo || !ws.sparks.iter().any(|s| s.conversation_id.is_some()) {
+    }
+    if !ws.sparks.iter().any(|s| s.conversation_id.is_some()) {
         return;
     }
     if !state.claim_chat_sync(user_id, now, CHAT_SYNC_INTERVAL_MS) {
         return;
     }
-    let chats = match state.douyin.list_chats(user_id, false, CHAT_SYNC_LIMIT).await {
+    let chats = match state.douyin.list_chats(user_id, CHAT_SYNC_LIMIT).await {
         Ok(chats) => chats,
         Err(err) => {
             warn!(user_id = %short_id(user_id), error = ?err, "friend sync failed");
@@ -183,7 +182,7 @@ async fn sync_friends_if_due(state: &AppState, user_id: &str, now: i64) {
     }
 }
 
-fn collect_due(ws: &WorkspaceData, since: i64, now: i64, is_demo: bool) -> Vec<Due> {
+fn collect_due(ws: &WorkspaceData, since: i64, now: i64) -> Vec<Due> {
     let mut due = Vec::new();
     for schedule in &ws.schedules {
         if !schedule.enabled || schedule.messages.is_empty() {
@@ -211,7 +210,6 @@ fn collect_due(ws: &WorkspaceData, since: i64, now: i64, is_demo: bool) -> Vec<D
                 message,
                 slot,
                 spark: spark.clone(),
-                is_demo,
             });
         }
     }

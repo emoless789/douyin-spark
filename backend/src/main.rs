@@ -1,11 +1,9 @@
 use douyin_fire_backend::{
-    app::{api, scheduler, state::AppState},
+    app::{api, preflight, scheduler, state::AppState},
     config::{self, Config},
-    infrastructure::{db::Db, logging},
-    modules::admin::config as admin_config,
+    infrastructure::logging,
 };
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -13,16 +11,14 @@ async fn main() -> anyhow::Result<()> {
     logging::init(&file.log)?;
 
     let cfg = Config::from_file(&file)?;
-    let db = Db::connect(&cfg.database_url).await?;
+    // Refuses to start unless every dependency and setting passes its check.
+    let ready = preflight::run(&cfg).await?;
     tracing::info!(
         database = "postgresql",
         signer = %cfg.signer_url,
         "starting douyin-fire backend"
     );
-    let admin_path = admin_config::config_path();
-    let admin = admin_config::bootstrap(&admin_path).await?;
-    tracing::info!(config = %admin_path.display(), "admin console credentials loaded");
-    let state = AppState::new(cfg.clone(), db).with_admin(admin);
+    let state = AppState::new(cfg.clone(), ready.db).with_admin(ready.admin);
 
     if cfg.scheduler_enabled {
         let scheduler_state = state.clone();
@@ -32,7 +28,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let app = api::app(state);
-    let listener = TcpListener::bind(&cfg.bind_addr).await?;
+    let listener = ready.listener;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     axum::serve(
         listener,

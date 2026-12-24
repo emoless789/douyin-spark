@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { Card } from '../components/ui'
+import { useI18n } from '../lib/i18n'
 export function StatTile({
   label,
   value,
@@ -22,8 +23,8 @@ export function StatTile({
 
 export function SectionTitle({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
   return (
-    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
-      <h2 className="m-0 text-[15px] font-semibold tracking-tight text-foreground">{children}</h2>
+    <div className="mb-2 flex flex-wrap items-end justify-between gap-2">
+      <h2 className="m-0 text-[13.5px] font-semibold tracking-tight text-foreground">{children}</h2>
       {aside && <div className="text-[12.5px] text-muted-foreground">{aside}</div>}
     </div>
   )
@@ -49,12 +50,11 @@ export function Pager({
   total: number
   onPage: (next: number) => void
 }) {
+  const { t } = useI18n()
   const pages = Math.max(1, Math.ceil(total / pageSize))
   return (
     <div className="flex items-center justify-between gap-3 px-4 py-3 text-[13px] text-muted-foreground">
-      <span>
-        共 {total} 条 · 第 {page} / {pages} 页
-      </span>
+      <span>{t('admin.pager.summary', { total, page, pages })}</span>
       <div className="flex gap-2">
         <button
           type="button"
@@ -62,7 +62,7 @@ export function Pager({
           onClick={() => onPage(page - 1)}
           className="h-7 cursor-pointer rounded-md border border-border bg-card px-2.5 text-foreground disabled:cursor-not-allowed disabled:opacity-50"
         >
-          上一页
+          {t('admin.pager.prev')}
         </button>
         <button
           type="button"
@@ -70,7 +70,7 @@ export function Pager({
           onClick={() => onPage(page + 1)}
           className="h-7 cursor-pointer rounded-md border border-border bg-card px-2.5 text-foreground disabled:cursor-not-allowed disabled:opacity-50"
         >
-          下一页
+          {t('admin.pager.next')}
         </button>
       </div>
     </div>

@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import { Card } from '../components/ui'
+import { useI18n } from '../lib/i18n'
 import { adminApi, fmtRate } from '../lib/adminApi'
 import type { AdminOverview, DailyPoint, DailyStats } from '../lib/adminApi'
 import { errorMessage, isUnauthorized } from '../lib/api'
 import { ErrorLine, SectionTitle, StatTile } from './shared'
 
 export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
+  const { t } = useI18n()
   const [overview, setOverview] = useState<AdminOverview | null>(null)
   const [daily, setDaily] = useState<DailyStats | null>(null)
   const [error, setError] = useState('')
@@ -34,7 +36,7 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
     return (
       <div className="flex flex-col gap-4">
         <ErrorLine message={error} />
-        {!error && <p className="text-[13px] text-muted-foreground">加载中…</p>}
+        {!error && <p className="text-[13px] text-muted-foreground">{t('admin.loading')}</p>}
       </div>
     )
   }
@@ -44,7 +46,7 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
-          <h1 className="m-0 text-xl font-semibold tracking-tight">概览</h1>
+          <h1 className="m-0 text-xl font-semibold tracking-tight">{t('admin.overview.title')}</h1>
           <p className="mt-1 text-[13px] text-muted-foreground">{overview.note}</p>
         </div>
         <button
@@ -52,77 +54,90 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
           onClick={() => setVersion((v) => v + 1)}
           className="h-8 cursor-pointer rounded-lg border border-border bg-card px-3 text-[13px] text-foreground hover:bg-accent"
         >
-          刷新
+          {t('admin.refresh')}
         </button>
       </div>
       <ErrorLine message={error} />
 
       <section>
-        <SectionTitle aside={`时区 UTC${formatOffset(overview.timezoneOffsetMinutes)}`}>发送情况</SectionTitle>
+        <SectionTitle aside={t('admin.overview.tzAside', { offset: formatOffset(overview.timezoneOffsetMinutes) })}>
+          {t('admin.overview.sendsSection')}
+        </SectionTitle>
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <StatTile
-            label="今日发送数"
+            label={t('admin.overview.todaySends')}
             value={overview.today.sends}
-            hint={`成功 ${overview.today.sent} · 失败 ${overview.today.failed}`}
+            hint={t('admin.overview.todayHint', { sent: overview.today.sent, failed: overview.today.failed })}
           />
           <StatTile
-            label="今日成功率"
+            label={t('admin.overview.todayRate')}
             value={fmtRate(overview.today.successRate)}
-            hint={overview.today.sends === 0 ? '今天还没有发送' : '按发送记录计算'}
+            hint={
+              overview.today.sends === 0
+                ? t('admin.overview.noSendsToday')
+                : t('admin.overview.basedOnRecords')
+            }
           />
           <StatTile
-            label="近 7 天发送"
+            label={t('admin.overview.last7Sends')}
             value={overview.last7Days.sends}
-            hint={`成功率 ${fmtRate(overview.last7Days.successRate)}`}
+            hint={t('admin.overview.rateHint', { rate: fmtRate(overview.last7Days.successRate) })}
           />
           <StatTile
-            label="近 30 天发送"
+            label={t('admin.overview.last30Sends')}
             value={overview.last30Days.sends}
-            hint={`成功率 ${fmtRate(overview.last30Days.successRate)}`}
+            hint={t('admin.overview.rateHint', { rate: fmtRate(overview.last30Days.successRate) })}
           />
         </div>
       </section>
 
       <section>
-        <SectionTitle>账号与任务</SectionTitle>
+        <SectionTitle>{t('admin.overview.accountsSection')}</SectionTitle>
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <StatTile
-            label="注册用户"
+            label={t('admin.overview.registeredUsers')}
             value={u.total}
-            hint={`累计注册 ${u.registeredTotal}（含已删除）`}
+            hint={t('admin.overview.registeredHint', { total: u.registeredTotal })}
           />
           <StatTile
-            label="注册量"
+            label={t('admin.overview.registrations')}
             value={u.registeredToday}
-            hint={`近 7 天 ${u.registeredLast7Days} · 近 30 天 ${u.registeredLast30Days}`}
+            hint={t('admin.overview.registrationsHint', {
+              last7: u.registeredLast7Days,
+              last30: u.registeredLast30Days,
+            })}
           />
           <StatTile
-            label="已连接抖音账号"
+            label={t('admin.overview.douyinConnected')}
             value={u.douyinConnected}
-            hint={`已停用账号 ${u.disabled}`}
+            hint={t('admin.overview.disabledAccounts', { count: u.disabled })}
           />
-          <StatTile label="火种账号（好友）" value={overview.sparks} hint="所有用户的火种联系人" />
           <StatTile
-            label="定时任务"
+            label={t('admin.overview.sparkContacts')}
+            value={overview.sparks}
+            hint={t('admin.overview.sparkContactsHint')}
+          />
+          <StatTile
+            label={t('admin.overview.schedules')}
             value={overview.schedules.total}
-            hint={`已启用 ${overview.schedules.enabled}`}
+            hint={t('admin.overview.enabledCount', { count: overview.schedules.enabled })}
           />
         </div>
       </section>
 
       <section>
-        <SectionTitle aside="最近 30 天，按服务器本地日期">每日发送</SectionTitle>
+        <SectionTitle aside={t('admin.overview.dailyAside')}>{t('admin.overview.dailySection')}</SectionTitle>
         <Card className="p-4">
           <DayBars series={daily.series} />
           <div className="mt-3 flex flex-wrap gap-4 text-[12.5px] text-muted-foreground">
-            <Legend className="bg-primary" label="成功" />
-            <Legend className="bg-destructive/70" label="失败" />
+            <Legend className="bg-primary" label={t('admin.overview.legendSent')} />
+            <Legend className="bg-destructive/70" label={t('admin.overview.legendFailed')} />
           </div>
         </Card>
       </section>
 
       <section>
-        <SectionTitle aside="最近 30 天">每日注册</SectionTitle>
+        <SectionTitle aside={t('admin.overview.last30Aside')}>{t('admin.overview.registrationsSection')}</SectionTitle>
         <Card className="p-4">
           <RegistrationBars series={daily.series} />
         </Card>
@@ -153,10 +168,11 @@ function shortDate(date: string): string {
 }
 
 function DayBars({ series }: { series: DailyPoint[] }) {
+  const { t } = useI18n()
   const max = Math.max(1, ...series.map((p) => p.sends))
   return (
     <div>
-      <div className="flex h-44 items-end gap-[3px]" role="img" aria-label="每日发送柱状图">
+      <div className="flex h-44 items-end gap-[3px]" role="img" aria-label={t('admin.overview.sendsChart')}>
         {series.map((point) => {
           const total = point.sends
           const sentH = (point.sent / max) * 100
@@ -165,7 +181,13 @@ function DayBars({ series }: { series: DailyPoint[] }) {
             <div
               key={point.date}
               className="flex h-full flex-1 flex-col justify-end"
-              title={`${point.date}：发送 ${total}，成功 ${point.sent}，失败 ${point.failed}，成功率 ${fmtRate(point.successRate)}`}
+              title={t('admin.overview.dayTipSends', {
+                date: point.date,
+                total,
+                sent: point.sent,
+                failed: point.failed,
+                rate: fmtRate(point.successRate),
+              })}
             >
               <div className="flex flex-col justify-end overflow-hidden rounded-t-sm" style={{ height: `${Math.max(total ? 3 : 0, sentH + failedH)}%` }}>
                 {point.failed > 0 && <div className="bg-destructive/70" style={{ height: `${failedH > 0 ? (failedH / Math.max(sentH + failedH, 1)) * 100 : 0}%` }} />}
@@ -185,16 +207,17 @@ function DayBars({ series }: { series: DailyPoint[] }) {
 }
 
 function RegistrationBars({ series }: { series: DailyPoint[] }) {
+  const { t } = useI18n()
   const max = Math.max(1, ...series.map((p) => p.registrations))
   const total = series.reduce((sum, p) => sum + p.registrations, 0)
   return (
     <div>
-      <div className="flex h-28 items-end gap-[3px]" role="img" aria-label="每日注册柱状图">
+      <div className="flex h-28 items-end gap-[3px]" role="img" aria-label={t('admin.overview.registrationsChart')}>
         {series.map((point) => (
           <div
             key={point.date}
             className="flex h-full flex-1 flex-col justify-end"
-            title={`${point.date}：注册 ${point.registrations}`}
+            title={t('admin.overview.dayTipRegistrations', { date: point.date, count: point.registrations })}
           >
             <div
               className="rounded-t-sm bg-foreground/60"
@@ -203,7 +226,7 @@ function RegistrationBars({ series }: { series: DailyPoint[] }) {
           </div>
         ))}
       </div>
-      <div className="mt-2 text-[12.5px] text-muted-foreground">30 天合计 {total} 人</div>
+      <div className="mt-2 text-[12.5px] text-muted-foreground">{t('admin.overview.registrationTotal', { count: total })}</div>
     </div>
   )
 }

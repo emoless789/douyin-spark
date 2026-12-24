@@ -7,6 +7,7 @@ import { useI18n } from '../lib/i18n'
 import { EASE_IN, EASE_OUT, SPRING_POP, fadeUpItem, staggerContainer } from '../lib/motion'
 import { api, errorMessage } from '../lib/api'
 import type { AuthInput } from '../lib/useWorkspace'
+import type { ToastFn } from '../lib/types'
 import { BrandMark, Button, PasswordToggle } from '../components/ui'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
@@ -24,10 +25,13 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 export function AuthPage({
   onLogin,
+  onNotify,
   theme,
   onToggleTheme,
 }: {
   onLogin: (input: AuthInput) => Promise<void>
+  /** Shows request results and errors as a toast, like the rest of the app. */
+  onNotify: ToastFn
   theme: Theme
   onToggleTheme: () => void
 }) {
@@ -38,29 +42,12 @@ export function AuthPage({
   const [password, setPassword] = useState('')
   const [shown, setShown] = useState(false)
   const [errors, setErrors] = useState<FieldErrors>({})
-  const [notice, setNotice] = useState('')
-  const [noticeIsError, setNoticeIsError] = useState(false)
   const [busy, setBusy] = useState<'form' | null>(null)
   const [code, setCode] = useState('')
-  const [codeRequired, setCodeRequired] = useState(false)
   const [cooldown, setCooldown] = useState(0)
   const [sendingCode, setSendingCode] = useState(false)
-  const needsCode = mode === 'register' && codeRequired
-
-  useEffect(() => {
-    let cancelled = false
-    api
-      .health()
-      .then((health) => {
-        if (!cancelled) setCodeRequired(Boolean(health.emailCodeRequired))
-      })
-      .catch(() => {
-        // Without health info the form simply does not ask for a code.
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [])
+  // Every sign-up verifies the address with a code.
+  const needsCode = mode === 'register'
 
   useEffect(() => {
     if (cooldown <= 0) return
@@ -75,24 +62,14 @@ export function AuthPage({
       return
     }
     setSendingCode(true)
-    setNotice('')
-    setNoticeIsError(false)
     try {
       await api.sendEmailCode(address)
       setCooldown(60)
-      setNotice(t('auth.codeSent'))
+      onNotify(t('auth.codeSent'))
     } catch (error) {
-      setNotice(errorMessage(error))
-      setNoticeIsError(true)
+      onNotify(errorMessage(error), { tone: 'error' })
     } finally {
       setSendingCode(false)
-    }
-  }
-
-  const clearNotice = () => {
-    if (notice) {
-      setNotice('')
-      setNoticeIsError(false)
     }
   }
 
@@ -100,8 +77,6 @@ export function AuthPage({
     if (next === mode || busy) return
     setMode(next)
     setErrors({})
-    setNotice('')
-    setNoticeIsError(false)
     setPassword('')
     setShown(false)
   }
@@ -128,8 +103,6 @@ export function AuthPage({
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return
 
-    setNotice('')
-    setNoticeIsError(false)
     setBusy('form')
     try {
       await onLogin({
@@ -140,8 +113,7 @@ export function AuthPage({
         code: needsCode ? code.trim() : undefined,
       })
     } catch (error) {
-      setNotice(errorMessage(error))
-      setNoticeIsError(true)
+      onNotify(errorMessage(error), { tone: 'error' })
     } finally {
       setBusy(null)
     }
@@ -248,7 +220,6 @@ export function AuthPage({
               onChange={(event) => {
                 setEmail(event.target.value)
                 if (errors.email) setErrors((prev) => ({ ...prev, email: undefined }))
-                clearNotice()
               }}
             />
             {errors.email && (
@@ -282,7 +253,7 @@ export function AuthPage({
                   type="button"
                   onClick={sendCode}
                   disabled={sendingCode || cooldown > 0 || busy !== null}
-                  className="h-9 shrink-0 cursor-pointer rounded-lg border border-border bg-card px-3 text-[13px] font-medium whitespace-nowrap text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                  className="h-[34px] shrink-0 cursor-pointer rounded-lg border border-border bg-card px-3 text-[13px] font-medium whitespace-nowrap text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {cooldown > 0 ? t('auth.resendIn', { count: cooldown }) : t('auth.getCode')}
                 </button>
@@ -300,10 +271,7 @@ export function AuthPage({
               <Label htmlFor="auth-password">{t('auth.passwordLabel')}</Label>
               <button
                 type="button"
-                onClick={() => {
-                  setNotice(t('auth.forgotNotice'))
-                  setNoticeIsError(false)
-                }}
+                onClick={() => onNotify(t('auth.forgotNotice'), { tone: 'info' })}
                 className="cursor-pointer rounded-sm text-[13px] text-foreground/80 underline-offset-4 transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/35"
               >
                 {t('auth.forgot')}
@@ -327,7 +295,6 @@ export function AuthPage({
                 onChange={(event) => {
                   setPassword(event.target.value)
                   if (errors.password) setErrors((prev) => ({ ...prev, password: undefined }))
-                  clearNotice()
                 }}
               />
               <span className="absolute inset-y-0 end-1.5 flex items-center">
@@ -340,26 +307,6 @@ export function AuthPage({
               </p>
             )}
           </div>
-
-          <AnimatePresence initial={false}>
-            {notice && (
-              <motion.p
-                key="auth-notice"
-                role={noticeIsError ? 'alert' : 'status'}
-                className={`m-0 rounded-lg px-3 py-2 text-[13px] leading-5 ${
-                  noticeIsError
-                    ? 'bg-destructive/10 text-destructive'
-                    : 'bg-accent text-accent-foreground'
-                }`}
-                initial={{ opacity: 0, y: -6, height: 0 }}
-                animate={{ opacity: 1, y: 0, height: 'auto' }}
-                exit={{ opacity: 0, y: -4, height: 0 }}
-                transition={{ duration: 0.22, ease: EASE_OUT }}
-              >
-                {notice}
-              </motion.p>
-            )}
-          </AnimatePresence>
 
           <Button
             variant="brand"

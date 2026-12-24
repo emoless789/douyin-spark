@@ -249,13 +249,7 @@ impl DouyinCtx {
     async fn load_real_session(
         &self,
         user_id: &str,
-        is_demo: bool,
     ) -> std::result::Result<DouyinSessionRow, DouyinError> {
-        if is_demo {
-            return Err(DouyinError::Rejected(
-                "演示账号没有真实抖音会话，请先连接真实抖音账号".to_string(),
-            ));
-        }
         self.db
             .load_douyin_session(user_id)
             .await
@@ -301,10 +295,9 @@ impl DouyinCtx {
     pub async fn list_chats(
         &self,
         user_id: &str,
-        is_demo: bool,
         limit: usize,
     ) -> std::result::Result<Vec<proto::ChatSummary>, DouyinError> {
-        let row = self.load_real_session(user_id, is_demo).await?;
+        let row = self.load_real_session(user_id).await?;
         let ua = self.signer_ua().await;
         let (jar, device, dy) = self.stored_client(&row, &ua)?;
         let mut chats = proto::im_fetch_chats(&dy, &ua, &self.cfg.douyin_imapi_base, limit)
@@ -320,14 +313,13 @@ impl DouyinCtx {
     pub async fn chat_messages(
         &self,
         user_id: &str,
-        is_demo: bool,
         conversation_id: &str,
         conversation_type: u32,
         short_id: u64,
         cursor: u64,
         limit: usize,
     ) -> std::result::Result<proto::MessagePage, DouyinError> {
-        let row = self.load_real_session(user_id, is_demo).await?;
+        let row = self.load_real_session(user_id).await?;
         let ua = self.signer_ua().await;
         let (_jar, _device, dy) = self.stored_client(&row, &ua)?;
         proto::im_fetch_messages(
@@ -348,13 +340,12 @@ impl DouyinCtx {
     pub async fn mark_chat_read(
         &self,
         user_id: &str,
-        is_demo: bool,
         conversation_id: &str,
         conversation_type: u32,
         short_id: u64,
         read_index: u64,
     ) -> std::result::Result<(), DouyinError> {
-        let row = self.load_real_session(user_id, is_demo).await?;
+        let row = self.load_real_session(user_id).await?;
         let ua = self.signer_ua().await;
         let (_jar, _device, dy) = self.stored_client(&row, &ua)?;
         proto::im_mark_read(
@@ -842,7 +833,6 @@ impl DouyinCtx {
             douyin_id: who.douyin_id,
             method: "qr".to_string(),
             connected_at: now_ms(),
-            is_demo: false,
             avatar: who.avatar,
         };
         // The user may have disconnected or replaced the QR while redirects
@@ -960,7 +950,6 @@ impl DouyinCtx {
             douyin_id: who.douyin_id,
             method: "password".to_string(),
             connected_at: now_ms(),
-            is_demo: false,
             avatar: who.avatar,
         };
         let stored = stored_session_from_jar(&jar, &domains);
@@ -978,16 +967,15 @@ impl DouyinCtx {
         Ok(account)
     }
 
-    /// Sends a text message to a spark. Demo connections succeed immediately;
-    /// real connections require a stored session and a bound conversation id.
+    /// Sends a text message to a spark. Requires a stored Douyin session and a
+    /// bound conversation id.
     pub async fn send_message(
         &self,
         user_id: &str,
-        is_demo: bool,
         spark: &Spark,
         text: &str,
     ) -> std::result::Result<(), String> {
-        self.try_send_message(user_id, is_demo, spark, text)
+        self.try_send_message(user_id, spark, text)
             .await
             .map_err(|e| format!("{e:#}"))
     }
@@ -995,14 +983,9 @@ impl DouyinCtx {
     async fn try_send_message(
         &self,
         user_id: &str,
-        is_demo: bool,
         spark: &Spark,
         text: &str,
     ) -> Result<()> {
-        if is_demo {
-            // Simulated demo connection: no Douyin session exists.
-            return Ok(());
-        }
         let row = self
             .db
             .load_douyin_session(user_id)
@@ -1015,7 +998,7 @@ impl DouyinCtx {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                anyhow!("该好友尚未绑定真实抖音会话（演示联系人无法真实发送），请重新添加后再试")
+                anyhow!("该好友尚未绑定真实抖音会话，请重新添加后再试")
             })?;
         let health = self
             .signer

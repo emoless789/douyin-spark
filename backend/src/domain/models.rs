@@ -30,9 +30,6 @@ pub struct DouyinAccount {
     pub douyin_id: String,
     pub method: String,
     pub connected_at: i64,
-    /// Simulated connection (no Douyin cookies stored; sends succeed locally).
-    #[serde(default)]
-    pub is_demo: bool,
     /// Douyin profile avatar URL, when the account-info call returned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
@@ -124,7 +121,7 @@ pub struct WorkspaceView {
 
 impl WorkspaceData {
     /// Drops contacts that are not bound to a real Douyin conversation (the
-    /// seeded demo friends) together with their plans and delivery records.
+    /// seeded unbound friends) together with their plans and delivery records.
     /// Returns how many contacts were removed.
     pub fn prune_unbound_sparks(&mut self) -> usize {
         let before = self.sparks.len();
@@ -196,13 +193,13 @@ mod tests {
     #[test]
     fn prune_keeps_only_real_contacts_and_their_plans_and_history() {
         let mut ws = WorkspaceData {
-            sparks: vec![spark("demo", None), spark("real", Some("0:1:1:2"))],
-            schedules: vec![plan("p-demo", "demo"), plan("p-real", "real")],
+            sparks: vec![spark("unbound", None), spark("real", Some("0:1:1:2"))],
+            schedules: vec![plan("p-unbound", "unbound"), plan("p-real", "real")],
             history: vec![
                 Delivery {
-                    id: "h-demo".into(),
-                    schedule_id: "p-demo".into(),
-                    spark_id: "demo".into(),
+                    id: "h-unbound".into(),
+                    schedule_id: "p-unbound".into(),
+                    spark_id: "unbound".into(),
                     message: "x".into(),
                     status: "sent".into(),
                     scheduled_for: 0,

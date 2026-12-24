@@ -32,7 +32,6 @@ pub struct UserRow {
     pub name: String,
     pub email: String,
     pub password_hash: String,
-    pub is_demo: bool,
     pub created_at: i64,
     pub data: WorkspaceData,
 }
@@ -138,6 +137,18 @@ CREATE TABLE IF NOT EXISTS email_codes (
     created_at BIGINT NOT NULL,
     PRIMARY KEY (email_lower, purpose)
 );
+-- One row per verification-code send attempt, successful or not. The code
+-- itself is never stored; `ip` is empty for admin-initiated test sends.
+CREATE TABLE IF NOT EXISTS email_send_log (
+    id BIGSERIAL PRIMARY KEY,
+    created_at BIGINT NOT NULL,
+    purpose TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    ip TEXT NOT NULL DEFAULT ''
+);
 "#;
 
 /// One-time data backfills, each recorded in `app_settings` so they run once.
@@ -155,7 +166,7 @@ const BACKFILLS: &[(&str, &str)] = &[
     (
         "backfill_registrations_v1",
         "INSERT INTO registration_log (user_id, created_at)
-         SELECT id, created_at FROM users WHERE NOT is_demo
+         SELECT id, created_at FROM users
          ON CONFLICT (user_id) DO NOTHING",
     ),
 ];
@@ -172,12 +183,17 @@ fn decode_error(err: impl std::error::Error + Send + Sync + 'static) -> sqlx::Er
 impl Db {
     /// Connects to PostgreSQL and ensures the schema exists.
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        Self::from_pool(Self::open_pool(url).await?).await
+    }
+
+    /// Opens a connection pool without touching the schema.
+    pub async fn open_pool(url: &str) -> anyhow::Result<PgPool> {
         let pool = PgPoolOptions::new()
             .max_connections(16)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(url)
             .await?;
-        Self::from_pool(pool).await
+        Ok(pool)
     }
 
     /// Creates a fresh schema on the server behind `admin_url` and returns a
@@ -209,7 +225,8 @@ impl Db {
         Self::from_pool(pool).await
     }
 
-    async fn from_pool(pool: PgPool) -> anyhow::Result<Self> {
+    /// Creates or migrates the schema on an open pool.
+    pub async fn from_pool(pool: PgPool) -> anyhow::Result<Self> {
         sqlx::raw_sql(SCHEMA_SQL).execute(&pool).await?;
         for (key, sql) in BACKFILLS {
             let done: Option<String> =
@@ -234,37 +251,33 @@ impl Db {
         name: &str,
         email: &str,
         password_hash: &str,
-        is_demo: bool,
         created_at: i64,
         data: &WorkspaceData,
     ) -> Result<(), CreateUserError> {
         let state = serde_json::to_value(data).map_err(|e| CreateUserError::Db(decode_error(e)))?;
         let result = sqlx::query(
-            "INSERT INTO users (id, name, email, email_lower, password_hash, is_demo, created_at, state_json)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO users (id, name, email, email_lower, password_hash, created_at, state_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(name)
         .bind(email)
         .bind(email.to_lowercase())
         .bind(password_hash)
-        .bind(is_demo)
         .bind(created_at)
         .bind(state)
         .execute(&self.pool)
         .await;
         match result {
             Ok(_) => {
-                if !is_demo {
-                    sqlx::query(
-                        "INSERT INTO registration_log (user_id, created_at) VALUES ($1, $2)
-                         ON CONFLICT (user_id) DO NOTHING",
-                    )
-                    .bind(id)
-                    .bind(created_at)
-                    .execute(&self.pool)
-                    .await?;
-                }
+                sqlx::query(
+                    "INSERT INTO registration_log (user_id, created_at) VALUES ($1, $2)
+                     ON CONFLICT (user_id) DO NOTHING",
+                )
+                .bind(id)
+                .bind(created_at)
+                .execute(&self.pool)
+                .await?;
                 Ok(())
             }
             Err(e) if is_unique_violation(&e) => Err(CreateUserError::EmailTaken),
@@ -277,7 +290,6 @@ impl Db {
         name: String,
         email: String,
         password_hash: String,
-        is_demo: bool,
         created_at: i64,
         state_json: String,
     ) -> sqlx::Result<UserRow> {
@@ -287,7 +299,6 @@ impl Db {
             name,
             email,
             password_hash,
-            is_demo,
             created_at,
             data,
         })
@@ -296,22 +307,21 @@ impl Db {
     async fn find_user(&self, column: &str, key: &str) -> sqlx::Result<Option<UserRow>> {
         // `column` is only ever one of the two hard-coded identifiers below.
         let sql = format!(
-            "SELECT id, name, email, password_hash, is_demo, created_at, state_json::text
+            "SELECT id, name, email, password_hash, created_at, state_json::text
              FROM users WHERE {column} = $1"
         );
-        let raw: Option<(String, String, String, String, bool, i64, String)> =
+        let raw: Option<(String, String, String, String, i64, String)> =
             sqlx::query_as(&sql)
                 .bind(key)
                 .fetch_optional(&self.pool)
                 .await?;
         raw.map(
-            |(id, name, email, password_hash, is_demo, created_at, state)| {
+            |(id, name, email, password_hash, created_at, state)| {
                 Self::parse_user(
                     id,
                     name,
                     email,
                     password_hash,
-                    is_demo,
                     created_at,
                     state,
                 )
@@ -458,27 +468,22 @@ impl Db {
         user_id: &str,
         f: impl FnOnce(&mut WorkspaceData) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        self.mutate_workspace_impl(user_id, f, false).await
+        self.mutate_workspace_impl(user_id, f).await
     }
 
-    /// Binds a real (non-demo) Douyin account to the workspace in one
-    /// transaction. Seeded demo friends, their plans and history are removed,
-    /// and the user stops being a demo user so the demo cleanup job never
-    /// deletes the account.
+    /// Binds a real Douyin account to the workspace in one transaction.
+    /// Contacts that are not bound to a real conversation are removed, with
+    /// their plans and history.
     pub async fn attach_real_account(
         &self,
         user_id: &str,
         account: DouyinAccount,
     ) -> Result<(), ApiError> {
-        self.mutate_workspace_impl(
-            user_id,
-            |ws| {
-                ws.prune_unbound_sparks();
-                ws.douyin = Some(account);
-                Ok(())
-            },
-            true,
-        )
+        self.mutate_workspace_impl(user_id, |ws| {
+            ws.prune_unbound_sparks();
+            ws.douyin = Some(account);
+            Ok(())
+        })
         .await
     }
 
@@ -486,7 +491,6 @@ impl Db {
         &self,
         user_id: &str,
         f: impl FnOnce(&mut WorkspaceData) -> Result<T, ApiError>,
-        mark_real: bool,
     ) -> Result<T, ApiError> {
         let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
         let raw: Option<String> = sqlx::query_scalar(
@@ -541,10 +545,9 @@ impl Db {
         }
         let encoded = serde_json::to_value(&data)
             .map_err(|e| ApiError::Internal(anyhow::anyhow!("encode workspace: {e}")))?;
-        sqlx::query("UPDATE users SET state_json = $1, is_demo = is_demo AND NOT $3 WHERE id = $2")
+        sqlx::query("UPDATE users SET state_json = $1 WHERE id = $2")
             .bind(encoded)
             .bind(user_id)
-            .bind(mark_real)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -636,13 +639,5 @@ impl Db {
                 .fetch_one(&self.pool)
                 .await?;
         Ok(count > 0)
-    }
-
-    pub async fn delete_demo_users_before(&self, cutoff: i64) -> sqlx::Result<u64> {
-        let result = sqlx::query("DELETE FROM users WHERE is_demo AND created_at < $1")
-            .bind(cutoff)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
     }
 }

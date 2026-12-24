@@ -30,11 +30,11 @@
 | `#/settings` 系统设置 | 火种平台 Profile（与抖音账号互相独立的平台登录账号）、首页提醒偏好、语言、深色模式、退出登录。顶栏火种账号入口前往平台 Profile。 |
 | 弹窗 | 通用 `Modal`：焦点陷阱、Esc 关闭、遮罩点击关闭、关闭后焦点归还、滚动锁定。移动端导航为抽屉。 |
 
-数据由 axum 后端（PostgreSQL）持久化：演示账号带一份示例种子（5 位好友、4 个启用计划、1 个暂停计划、最近 6 天的发送记录），新注册账号从空数据开始；主题与语言仍存于 `localStorage`（`theme` / `spark.locale`）。
+数据由 axum 后端（PostgreSQL）持久化：新注册账号从空数据开始；主题与语言仍存于 `localStorage`（`theme` / `spark.locale`）。
 
 ## 本地运行
 
-先启动后端（真实抖音登录/发送还需要签名 sidecar；仅体验演示流程时可不启动 sidecar）：
+先启动后端（需要签名 sidecar，否则启动前检测失败、后端不会启动）：
 
 ```powershell
 # 可选：真实抖音协议签名 sidecar（默认 127.0.0.1:8790）
@@ -63,23 +63,23 @@ npm run lint
 npm run build
 ```
 
-首次体验直接注册账号 → 连接抖音 → 进入值守台。未启动签名 sidecar 时连接页自动进入演示模式（「模拟已扫码」→「模拟手机确认」）；sidecar 可用时使用真实扫码或密码登录。
+首次体验直接注册账号 → 连接抖音 → 进入值守台。仅签名 sidecar 可用时连接页显示真实扫码或密码登录。
 
 ## 与后端对接（axios）
 
 `src/lib/api.ts` 用 axios（`withCredentials: true`）封装所有接口：
 
-- 认证：`POST /api/auth/register`、`/login`、`/demo` 由后端设置 HttpOnly 会话 Cookie `hz_session`；`POST /api/auth/logout` 清除。
+- 认证：`POST /api/auth/register`、`/login` 由后端设置 HttpOnly 会话 Cookie `hz_session`；`POST /api/auth/logout` 清除。
 - 工作区：`GET /api/workspace` 初始化并每 10 秒轮询；`PATCH /api/workspace/profile`、`/prefs`；`POST /api/sparks`；`PUT /api/schedules/{id}`；`POST /api/schedules/{id}/toggle`、`/send`；`POST /api/deliveries/{id}/retry`。每个变更接口返回完整的最新 `AppState`。
-- 抖音连接：`GET /api/health` 判断签名 sidecar 是否可用；真实扫码 `POST /api/douyin/qr` → 轮询 `GET /api/douyin/qr/status` → 图片 `GET /api/douyin/qr/image`；密码登录 `POST /api/douyin/password`；演示连接 `POST /api/douyin/demo-connect`；断开 `DELETE /api/douyin`。
+- 抖音连接：`GET /api/health` 判断签名 sidecar 是否可用；真实扫码 `POST /api/douyin/qr` → 轮询 `GET /api/douyin/qr/status` → 图片 `GET /api/douyin/qr/image`；密码登录 `POST /api/douyin/password`；断开 `DELETE /api/douyin`。
 - 开发代理：`vite.config.ts` 将 `/api` 代理到 `frontend.proxy_target`（默认 `http://127.0.0.1:8787`）。如前后端不同源，可在 `backend/config.yml` 的 `frontend.api_base_url` 中填写绝对地址（例如 `https://api.example.com/api`），同时保证会话 Cookie 可随请求发送。前端配置统一写在 `backend/config.yml` 的 `frontend` 段，不使用环境变量或 `.env` 文件。
 
 ## 前端数据边界
 
 - 账号、抖音连接、好友、计划、发送记录与偏好全部由后端 PostgreSQL 持久化；`src/lib/useWorkspace.ts` 只缓存服务端返回的 `AppState`，变更后用服务端响应替换本地状态。
 - 自动发送由后端调度器执行（每 15 秒检查一次，只发送刚跨过时刻且当天尚未发过的计划）；前端轮询同步结果，页面关闭期间到期的计划仍会发送。
-- 新增守护的候选好友来自 `src/lib/seed.ts` 的 `SPARK_CANDIDATES`（演示联系人，没有真实 `conversationId`）；真实好友列表绑定尚未接入，真实连接下向未绑定会话的联系人发送会记录为失败。
-- 演示账号（没有 `douyin_sessions` 记录）的发送模拟成功；真实连接的发送经签名 sidecar 调用 imapi `v1/message/send`。验证码（SMS）登录暂未接入抖音协议，界面会提示改用扫码或密码登录。
+- 新增守护的候选好友来自真实抖音聊天列表（需先连接抖音账号）；向没有 `conversationId` 的联系人发送会记录为失败。
+- 发送经签名 sidecar 调用 imapi `v1/message/send`；未连接抖音的账号发送会记为失败。验证码（SMS）登录暂未接入抖音协议，界面会提示改用扫码或密码登录。
 
 ## 目录
 
@@ -88,7 +88,7 @@ src/
   App.tsx                     # 封面 / 登录 → 连接 → 应用壳的路由与编排、Toast
   pages/                      # Cover、Auth、Onboarding、Today、Sparks、Schedules、History、Settings
   components/
-    ConnectPanel.tsx          # 扫码 / 密码 / 验证码连接与演示二维码
+    ConnectPanel.tsx          # 扫码 / 密码 / 验证码连接
     ScheduleModal.tsx         # 计划编辑（时间、发送日、轮换文案）
     AddSparkModal.tsx         # 新增守护
     TimeField.tsx             # 24 小时制时间选择
@@ -97,7 +97,6 @@ src/
   lib/
     types.ts / format.ts      # 类型、时间与队列计算
     api.ts                    # axios 客户端与全部后端接口
-    seed.ts                   # 候选好友与演示种子文案
     useWorkspace.ts           # 服务端工作区状态、轮询与动作
     utils.ts                  # cn()（clsx + tailwind-merge）
     hooks.ts / styles.ts      # 主题、时钟、hash 路由、cva 按钮样式

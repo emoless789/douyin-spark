@@ -5,6 +5,7 @@
 //! client sends the mask back unchanged.
 
 use crate::common::error::ApiError;
+use crate::common::util::now_ms;
 use crate::app::state::AppState;
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -17,6 +18,7 @@ use std::time::Duration;
 pub const SETTINGS_KEY: &str = "email_settings";
 pub const SECRET_MASK: &str = "••••••••";
 pub const PURPOSE_REGISTER: &str = "register";
+pub const PURPOSE_TEST: &str = "test";
 
 /// Bundled HTML template for the verification email. Placeholders: `{{subject}}`,
 /// `{{to}}`, `{{code}}`, `{{ttl}}`; values are HTML-escaped before substitution.
@@ -25,10 +27,9 @@ const VERIFICATION_HTML: &str = include_str!("email_templates/verification_code.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct EmailSettings {
-    /// Codes can be sent (provider configured and switched on).
+    /// Codes can be sent (provider configured and switched on). Registration
+    /// always requires a valid code, so turning this off also stops sign-ups.
     pub enabled: bool,
-    /// Registration requires a valid code.
-    pub require_code: bool,
     /// `http` or `smtp`.
     pub provider: String,
     pub code_ttl_minutes: i64,
@@ -64,7 +65,6 @@ impl Default for EmailSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            require_code: false,
             provider: "http".to_string(),
             code_ttl_minutes: 10,
             subject: "验证码".to_string(),
@@ -95,14 +95,6 @@ pub async fn load_settings(state: &AppState) -> Result<EmailSettings, ApiError> 
             .map_err(|e| ApiError::Internal(anyhow::anyhow!("corrupt email settings: {e}"))),
         None => Ok(EmailSettings::default()),
     }
-}
-
-/// Whether registration must currently present a valid code.
-pub async fn code_required(state: &AppState) -> bool {
-    load_settings(state)
-        .await
-        .map(|s| s.enabled && s.require_code)
-        .unwrap_or(false)
 }
 
 fn is_secret_name(name: &str) -> bool {
@@ -245,6 +237,29 @@ pub async fn send_code(settings: &EmailSettings, to: &str, code: &str) -> Result
         "http" => send_http(settings, &vars).await,
         "smtp" => send_smtp(settings, &vars).await,
         _ => Err("邮件通道未配置".to_string()),
+    }
+}
+
+/// Writes one row to the admin send log. Logging is best effort: a database
+/// error here is reported but never turns a delivered code into a failed request.
+pub async fn record_attempt(
+    state: &AppState,
+    purpose: &str,
+    to: &str,
+    provider: &str,
+    ip: &str,
+    outcome: &Result<(), String>,
+) {
+    let (status, error) = match outcome {
+        Ok(()) => ("sent", None),
+        Err(message) => ("failed", Some(message.as_str())),
+    };
+    if let Err(err) = state
+        .db
+        .append_email_log(now_ms(), purpose, to, provider, status, error, ip)
+        .await
+    {
+        tracing::warn!(error = %err, "failed to record email send log");
     }
 }
 

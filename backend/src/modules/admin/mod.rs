@@ -105,6 +105,7 @@ pub fn router() -> Router<AppState> {
         .route("/users/{id}/schedules/{sid}/toggle", post(toggle_schedule))
         .route("/email-settings", get(get_email_settings).put(put_email_settings))
         .route("/email-settings/test", post(test_email))
+        .route("/email-logs", get(email_logs))
         .route("/audit", get(audit_log))
 }
 
@@ -215,9 +216,9 @@ async fn overview(State(state): State<AppState>, _op: AdminOperator) -> Result<J
     let until = now + DAY_MS;
     let db = &state.db;
 
-    let today = db.send_counts(None, true, today_from, today_to).await?;
-    let week = db.send_counts(None, true, week_from, until).await?;
-    let month = db.send_counts(None, true, month_from, until).await?;
+    let today = db.send_counts(None, today_from, today_to).await?;
+    let week = db.send_counts(None, week_from, until).await?;
+    let month = db.send_counts(None, month_from, until).await?;
     let totals = db.overview_totals().await?;
     let reg_today = db.registrations_between(today_from, today_to).await?;
     let reg_week = db.registrations_between(week_from, until).await?;
@@ -227,7 +228,7 @@ async fn overview(State(state): State<AppState>, _op: AdminOperator) -> Result<J
     Ok(Json(json!({
         "generatedAt": now,
         "timezoneOffsetMinutes": offset / 60_000,
-        "note": "统计不含演示账号；发送记录从本功能上线（及回填）后开始计入明细。",
+        "note": "统计包含全部账号；发送记录从本功能上线（及回填）后开始计入明细。",
         "today": counts_json(today),
         "last7Days": counts_json(week),
         "last30Days": counts_json(month),
@@ -314,8 +315,8 @@ async fn daily_stats(
 #[serde(rename_all = "camelCase")]
 struct UsersQuery {
     q: Option<String>,
-    /// `real` (default) hides demo accounts; `all` includes them.
-    scope: Option<String>,
+    /// `1` keeps only users with a Douyin account connected.
+    douyin: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -327,24 +328,23 @@ async fn list_users(
 ) -> Result<Json<Value>, ApiError> {
     let page = q.page.unwrap_or(1).max(1);
     let size = q.page_size.unwrap_or(20).clamp(1, 100);
-    let include_demo = q.scope.as_deref() == Some("all");
+    let douyin_only = matches!(q.douyin.as_deref(), Some("1" | "true"));
     let search = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let now = now_ms();
     let (from, to) = local_day_bounds(now, local_offset_ms());
     let (rows, total) = state
         .db
-        .list_users_admin(include_demo, search, from, to, size, (page - 1) * size)
+        .list_users_admin(search, douyin_only, from, to, size, (page - 1) * size)
         .await?;
 
     let items: Vec<Value> = rows
         .into_iter()
-        .map(|(id, name, email, is_demo, disabled, created_at, last_login, text, has_cookies, t, s, f)| {
+        .map(|(id, name, email, disabled, created_at, last_login, text, has_cookies, t, s, f)| {
             let ws: WorkspaceData = serde_json::from_str(&text).unwrap_or_default();
             json!({
                 "id": id,
                 "name": name,
                 "email": email,
-                "isDemo": is_demo,
                 "disabled": disabled,
                 "createdAt": created_at,
                 "lastLoginAt": last_login,
@@ -370,7 +370,7 @@ async fn user_detail(
     _op: AdminOperator,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (uid, name, email, is_demo, disabled, created_at, last_login, text, has_cookies) = state
+    let (uid, name, email, disabled, created_at, last_login, text, has_cookies) = state
         .db
         .user_admin_row(&id)
         .await?
@@ -381,9 +381,9 @@ async fn user_detail(
     let now = now_ms();
     let (from, to) = local_day_bounds(now, local_offset_ms());
     let db = &state.db;
-    let today = db.send_counts(Some(&uid), false, from, to).await?;
-    let week = db.send_counts(Some(&uid), false, now - 7 * DAY_MS, now + DAY_MS).await?;
-    let month = db.send_counts(Some(&uid), false, now - 30 * DAY_MS, now + DAY_MS).await?;
+    let today = db.send_counts(Some(&uid), from, to).await?;
+    let week = db.send_counts(Some(&uid), now - 7 * DAY_MS, now + DAY_MS).await?;
+    let month = db.send_counts(Some(&uid), now - 30 * DAY_MS, now + DAY_MS).await?;
 
     let mut deliveries = ws.history.clone();
     deliveries.truncate(200);
@@ -392,7 +392,6 @@ async fn user_detail(
             "id": uid,
             "name": name,
             "email": email,
-            "isDemo": is_demo,
             "disabled": disabled,
             "createdAt": created_at,
             "lastLoginAt": last_login,
@@ -553,10 +552,7 @@ async fn put_email_settings(
     let raw = serde_json::to_string(&incoming)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("encode email settings: {e}")))?;
     state.db.put_setting(email::SETTINGS_KEY, &raw).await?;
-    let detail = format!(
-        "provider={} enabled={} requireCode={}",
-        incoming.provider, incoming.enabled, incoming.require_code
-    );
+    let detail = format!("provider={} enabled={}", incoming.provider, incoming.enabled);
     state
         .db
         .append_audit(now_ms(), &op.username, "email.update", email::SETTINGS_KEY, &detail)
@@ -572,6 +568,7 @@ struct TestEmailReq {
 async fn test_email(
     State(state): State<AppState>,
     op: AdminOperator,
+    ClientIp(ip): ClientIp,
     Json(req): Json<TestEmailReq>,
 ) -> Result<Json<Value>, ApiError> {
     let to = validate_email(&req.to)?;
@@ -580,14 +577,56 @@ async fn test_email(
     }
     let settings = email::load_settings(&state).await?;
     let code = email::generate_code();
-    email::send_code(&settings, &to, &code)
-        .await
-        .map_err(ApiError::BadGateway)?;
+    let outcome = email::send_code(&settings, &to, &code).await;
+    email::record_attempt(&state, email::PURPOSE_TEST, &to, &settings.provider, &ip, &outcome).await;
+    outcome.map_err(ApiError::BadGateway)?;
     state
         .db
         .append_audit(now_ms(), &op.username, "email.test", &to, &settings.provider)
         .await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmailLogQuery {
+    /// `sent`, `failed`, or anything else for all attempts.
+    status: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn email_logs(
+    State(state): State<AppState>,
+    _op: AdminOperator,
+    Query(q): Query<EmailLogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let page = q.page.unwrap_or(1).max(1);
+    let size = q.page_size.unwrap_or(50).clamp(1, 200);
+    let status = match q.status.as_deref() {
+        Some(s @ ("sent" | "failed")) => Some(s),
+        _ => None,
+    };
+    let (rows, total) = state
+        .db
+        .list_email_logs(status, size, (page - 1) * size)
+        .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, at, purpose, recipient, provider, status, error, ip)| {
+            json!({
+                "id": id,
+                "at": at,
+                "purpose": purpose,
+                "recipient": recipient,
+                "provider": provider,
+                "status": status,
+                "error": error,
+                "ip": ip
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "total": total, "page": page, "pageSize": size })))
 }
 
 // ---------------------------------------------------------------------------

@@ -24,7 +24,7 @@ npm run dev
 
 浏览器打开 `http://localhost:5173`。后端只提供 `http://127.0.0.1:8787/api/*`，访问非 `/api` 路径返回 404 JSON。生产环境可执行 `npm run build` 后由独立静态服务器（如 Nginx）托管 `frontend/dist`，并把 `/api` 反代到后端即可。
 
-未启动签名 sidecar 时后端仍可启动：健康检查回报 `"signer": false`，前端连接页自动切换为演示模式（`POST /api/douyin/demo-connect`）。
+签名 sidecar 不可用时后端不会启动（启动前检测失败并退出）。前端连接页只在健康检查回报 `"signer": true` 时显示真实扫码 / 密码登录。
 
 ## 配置
 
@@ -46,7 +46,6 @@ database:
 | `server.bind` | `127.0.0.1:8787` | 监听地址 |
 | `server.cors_origins` | `http://localhost:5173`、`http://127.0.0.1:5173` | 允许携带凭据的跨域来源（列表）；同源部署或 Vite 代理时无需改 |
 | `server.cookie_secure` | `false` | HTTPS 部署时设为 `true`，会话 Cookie 加 `Secure` |
-| `server.demo_connect` | `true` | 演示模式总开关：是否允许 `POST /api/auth/demo` 与 `POST /api/douyin/demo-connect`（模拟抖音连接）；生产环境设为 `false` |
 | `server.session_ttl_days` | `30` | 登录会话有效天数 |
 | `database.url` | 无（必填） | PostgreSQL 连接串；启动时自动建表，`state_json` 为 `JSONB` |
 | `database.test_url` | `postgres://postgres:postgres@127.0.0.1:5432/postgres` | 集成测试使用的服务器 |
@@ -68,10 +67,9 @@ database:
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/health` | 服务与签名 sidecar 状态：`{ ok, signer, signer_bdms, demo_connect }` |
+| `GET /api/health` | 服务与签名 sidecar 状态：`{ ok, signer, signer_bdms }` |
 | `POST /api/auth/register` | `{name,email,password}` → 201，新账号工作区为空 |
 | `POST /api/auth/login` | `{email,password}` → 设置会话 Cookie，返回工作区 |
-| `POST /api/auth/demo` | `{locale?}` → 创建带示例种子和演示抖音连接的临时演示账号 |
 | `POST /api/auth/logout` | 删除会话并清除 Cookie |
 | `POST /api/auth/password` | `{currentPassword,newPassword}` → 修改密码；其它设备的会话全部失效，当前会话保留。当前密码错误返回 400 |
 | `DELETE /api/auth/account` | `{password}` → 验证密码后永久删除账号（会话、抖音凭证级联删除）并清除 Cookie |
@@ -91,7 +89,6 @@ database:
 | `GET /api/douyin/chats?limit=100` | 真实抖音聊天列表（按最近消息倒序；`limit` 1–300）：`{chats: [{conversationId, conversationType, conversationShortId, name, avatar?, isGroup, peerUid?, peerSecUid?, lastMessage?, lastMessageTime, lastMessageIndex?, unreadCount, streakDays, streakExpiresAt?}]}`，`streakDays` 为抖音火花连续天数（已断开时为 0）；直聊昵称经签名的 `im/user/info` 补全，失败保留备注/兜底名 |
 | `GET /api/douyin/chats/messages` | 会话历史一页：`conversationId, conversationType, conversationShortId`，可选 `cursor`（上一页 `nextCursor`，空为最新一页）、`limit`（1–100）；返回 `{messages: [{serverMessageId, index, senderUid, senderSecUid?, messageType, text, time, isMine}], nextCursor, hasMore}` |
 | `POST /api/douyin/chats/read` | `{conversationId, conversationType, conversationShortId, readIndex}` 在抖音服务器标记已读（`v3/conversation/mark_read`） |
-| `POST /api/douyin/demo-connect` | `{method?, nickname?}` 写入演示连接（同时删除真实会话） |
 | `DELETE /api/douyin` | 断开抖音连接（保留好友、计划与记录） |
 
 数据变更接口都返回完整的最新工作区，前端（axios）直接用响应替换本地状态。
@@ -99,13 +96,13 @@ database:
 ## 数据与安全
 
 - 密码使用 Argon2id 哈希（并发哈希用信号量限制为 4，避免内存耗尽）；会话令牌 32 字节随机值，数据库只存 SHA-256 摘要。未知邮箱登录也会执行一次等价哈希校验，避免通过响应时间枚举邮箱。
-- 认证接口按 IP / 邮箱做固定窗口限流（注册 20 次/10 分钟/IP、5 次/10 分钟/邮箱；登录 30 次/5 分钟/IP、8 次/5 分钟/邮箱；演示登录 15 次/10 分钟/IP；抖音密码登录与二维码开始按用户限流），超限返回 `429`。
+- 认证接口按 IP / 邮箱做固定窗口限流（注册 20 次/10 分钟/IP、5 次/10 分钟/邮箱；登录 30 次/5 分钟/IP、8 次/5 分钟/邮箱；抖音密码登录与二维码开始按用户限流），超限返回 `429`。
 - 所有变更请求（POST/PUT/PATCH/DELETE）带 `Origin` 头时，只接受同 Host 或 `CORS_ORIGINS` 白名单来源，否则返回 `403`；会话 Cookie 为 `HttpOnly; SameSite=Lax`，与 JSON 请求体和 CORS 白名单共同防 CSRF。
 - 每个用户的工作区、抖音会话相互隔离；调度器与手动发送 / 重试共用按用户粒度的互斥锁，避免同一计划并发重复发送。发送结果只记录不回写会话，避免与并发重连互相覆盖。
 - PostgreSQL 表：`users`（含 `state_json` JSONB 工作区）、`sessions`、`douyin_sessions`（Cookie / 设备 / 账号资料 JSON）。工作区变更在事务内用 `SELECT ... FOR UPDATE` 锁行，并发写入不会互相覆盖。
-- 演示账号没有 `douyin_sessions` 记录，发送直接模拟成功；真实连接（扫码 / 密码）保存 Cookie 并通过 sidecar 调用 imapi `v1/message/send`。
-- 火花连续天数来自会话扩展字段 `a:consecutive_chat`（`天数:开始:截止:…`，截止时间之后视为断开）。真实账号的好友每 10 分钟由调度器从聊天列表刷新一次 `streak` 与头像；扫码 / 密码连接真实账号时会清理演示遗留的好友、计划与发送记录，并把账号标记为非演示（否则 7 天后的演示账号清理任务会删除该账号）。
-- 真实聊天列表来自 imapi `v1/message/get_message_by_init`（cmd 2043，游标分页）；前端「新增守护」在真实账号下直接列出聊天，并把 `conversationId` / `conversationShortId` / `conversationType` 写入 `Spark`。发送时若已存短 ID/类型则跳过 inbox 扫描直接取会话票据，旧数据才会回退分页查找。演示账号调用聊天接口返回 400。
+- 发送要求账号已连接真实抖音会话（扫码 / 密码登录保存 Cookie），未连接时发送会记为失败；真实连接通过 sidecar 调用 imapi `v1/message/send`。
+- 火花连续天数来自会话扩展字段 `a:consecutive_chat`（`天数:开始:截止:…`，截止时间之后视为断开）。真实账号的好友每 10 分钟由调度器从聊天列表刷新一次 `streak` 与头像；扫码 / 密码连接真实账号时会清理未绑定真实会话的好友、计划与发送记录。
+- 真实聊天列表来自 imapi `v1/message/get_message_by_init`（cmd 2043，游标分页）；前端「新增守护」在真实账号下直接列出聊天，并把 `conversationId` / `conversationShortId` / `conversationType` 写入 `Spark`。发送时若已存短 ID/类型则跳过 inbox 扫描直接取会话票据，旧数据才会回退分页查找。未连接抖音的账号调用聊天接口返回 400。
 - 扫码 / 密码登录与发送流程沿用已验证的 web 协议；昵称补全（`aweme/v1/web/im/user/info`）走 sidecar `/sign`，失败只降级显示不阻断列表。已读标记（cmd 2002）不会自动触发，由前端/调用方显式提交 `readIndex`。
 - SMS 验证码登录未接入抖音协议，前端会提示改用扫码或密码登录。
 - 调度器只发送落在 `(上次轮询, 本次轮询]` 区间、计划启用后（`enabledAt` 之后）且当天尚未发过的计划；窗口跨本地午夜时会同时检查前一天与当天的时段。停机或断连期间错过的时刻不会补发，正在发送的计划即使被编辑也会如实记录本次发送。
@@ -116,7 +113,7 @@ database:
 cargo test --all-targets
 ```
 
-测试数据库由 `config.yml` 的 `database.test_url` 指定。集成测试会在该服务器上为每个测试创建独立 schema，不依赖开发库。`tests/api.rs` 覆盖注册 / 登录 / 登出、会话隔离、演示工作区、计划与好友增改、立即发送与同日去重、失败重试与轮换推进、断开 / 重连、签名服务不可用时的错误码、Origin 防护与演示限流、`server.demo_connect` 开关，以及调度器到期发送 / 不追溯 / 不重复。`src/bin/probe.rs` 仍保留为抖音协议调试工具，其开关在 `probe` 段中。
+测试数据库由 `config.yml` 的 `database.test_url` 指定。集成测试会在该服务器上为每个测试创建独立 schema，不依赖开发库。`tests/api.rs` 覆盖注册 / 登录 / 登出、会话隔离、工作区、计划与好友增改、立即发送与同日去重、失败发送与轮换推进、断开 / 重连、签名服务不可用时的错误码、Origin 防护与限流，以及调度器到期发送 / 不追溯 / 不重复。`src/bin/probe.rs` 仍保留为抖音协议调试工具，其开关在 `probe` 段中。
 
 ## 代码结构
 
@@ -135,7 +132,7 @@ src/
     util.rs          # 通用小工具
   domain/
     models.rs        # Spark / Schedule / Delivery 等模型
-    seed.rs          # 演示账号种子（与前端原型一致）
+    seed.rs          # 新账号的空工作区
     time_util.rs     # 本地时区 HH:mm 时段计算
   infrastructure/
     db.rs            # PostgreSQL 存储（sqlx 连接池）

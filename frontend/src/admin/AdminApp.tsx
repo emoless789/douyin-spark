@@ -1,8 +1,25 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { LogOut } from 'lucide-react'
+import {
+  ClipboardList,
+  LayoutDashboard,
+  Languages,
+  LogOut,
+  Mail,
+  MonitorSmartphone,
+  Moon,
+  Smartphone,
+  Sun,
+  Users,
+} from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
 import { BrandMark, Button, Card, TextField } from '../components/ui'
+import { ToastViewport } from '../components/Toast'
+import { useToasts } from '../lib/useToasts'
+import { useI18n } from '../lib/i18n'
+import type { TranslationKey } from '../lib/i18n'
+import type { ThemePreference } from '../lib/hooks'
 import { adminApi } from '../lib/adminApi'
 import { errorMessage, isUnauthorized } from '../lib/api'
 import { AdminOverviewPage } from './AdminOverviewPage'
@@ -10,16 +27,39 @@ import { AdminUsersPage } from './AdminUsersPage'
 import { AdminEmailPage } from './AdminEmailPage'
 import { AdminAuditPage } from './AdminAuditPage'
 
-const TABS = [
-  { path: '/admin', label: '概览' },
-  { path: '/admin/users', label: '用户' },
-  { path: '/admin/email', label: '邮件验证码' },
-  { path: '/admin/audit', label: '审计日志' },
-] as const
+type AdminTab = { path: string; labelKey: TranslationKey; Icon: LucideIcon }
 
-export function AdminApp() {
+// Sidebar groups. A group without a label renders as a plain block (the overview).
+const NAV_GROUPS: ReadonlyArray<{ labelKey?: TranslationKey; tabs: ReadonlyArray<AdminTab> }> = [
+  { tabs: [{ path: '/admin', labelKey: 'admin.tab.overview', Icon: LayoutDashboard }] },
+  {
+    labelKey: 'admin.group.accounts',
+    tabs: [
+      { path: '/admin/users', labelKey: 'admin.tab.users', Icon: Users },
+      { path: '/admin/douyin', labelKey: 'admin.tab.douyin', Icon: Smartphone },
+    ],
+  },
+  {
+    labelKey: 'admin.group.system',
+    tabs: [
+      { path: '/admin/email', labelKey: 'admin.tab.email', Icon: Mail },
+      { path: '/admin/audit', labelKey: 'admin.tab.audit', Icon: ClipboardList },
+    ],
+  },
+]
+
+const TABS: ReadonlyArray<AdminTab> = NAV_GROUPS.flatMap((group) => group.tabs)
+
+interface AdminAppProps {
+  themePreference: ThemePreference
+  onSetTheme: (next: ThemePreference) => void
+}
+
+export function AdminApp({ themePreference, onSetTheme }: AdminAppProps) {
+  const { t } = useI18n()
   const { pathname } = useLocation()
   const navigate = useNavigate()
+  const { toasts, toast, dismissToast } = useToasts()
   // undefined while checking the session, null when signed out.
   const [admin, setAdmin] = useState<{ username: string } | null | undefined>(undefined)
 
@@ -50,12 +90,18 @@ export function AdminApp() {
   if (admin === undefined) {
     return (
       <main className="flex min-h-dvh items-center justify-center bg-background text-[13px] text-muted-foreground">
-        正在确认管理员身份…
+        {t('admin.checking')}
       </main>
     )
   }
   if (admin === null) {
-    return <AdminLoginPage onLoggedIn={(name) => setAdmin({ username: name })} />
+    return (
+      <AdminLoginPage
+        onLoggedIn={(name) => setAdmin({ username: name })}
+        themePreference={themePreference}
+        onSetTheme={onSetTheme}
+      />
+    )
   }
 
   const onAuthLost = () => setAdmin(null)
@@ -66,55 +112,146 @@ export function AdminApp() {
   )
 
   let page
-  if (active === '/admin/users') page = <AdminUsersPage onAuthLost={onAuthLost} />
-  else if (active === '/admin/email') page = <AdminEmailPage onAuthLost={onAuthLost} />
+  if (active === '/admin/users') page = <AdminUsersPage key="spark" onAuthLost={onAuthLost} />
+  else if (active === '/admin/douyin')
+    page = <AdminUsersPage key="douyin" mode="douyin" onAuthLost={onAuthLost} />
+  else if (active === '/admin/email')
+    page = (
+      <AdminEmailPage
+        view={pathname.startsWith('/admin/email/logs') ? 'logs' : 'config'}
+        onAuthLost={onAuthLost}
+        toast={toast}
+      />
+    )
+
   else if (active === '/admin/audit') page = <AdminAuditPage onAuthLost={onAuthLost} />
   else page = <AdminOverviewPage onAuthLost={onAuthLost} />
 
   return (
-    <div className="min-h-dvh bg-background text-foreground">
-      <header className="sticky top-0 z-20 border-b border-border bg-card/90 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-[1240px] items-center justify-between gap-4 px-5">
-          <div className="flex min-w-0 items-center gap-3">
-            <BrandMark size={22} />
-            <span className="truncate text-[14px] font-semibold">管理后台</span>
-            <span className="hidden truncate text-[12.5px] text-muted-foreground sm:inline">
-              {admin.username}
-            </span>
+    <div className="flex min-h-dvh flex-col bg-background text-foreground md:flex-row">
+      <aside className="flex flex-col gap-4 border-b border-border bg-card p-4 md:sticky md:top-0 md:h-dvh md:w-56 md:shrink-0 md:border-r md:border-b-0">
+        <div className="flex min-w-0 items-center gap-3">
+          <BrandMark size={22} />
+          <div className="flex min-w-0 flex-col">
+            <span className="truncate text-[14px] font-semibold">{t('admin.brand')}</span>
+            <span className="truncate text-[12.5px] text-muted-foreground">{admin.username}</span>
           </div>
-          <nav className="flex items-center gap-1 overflow-x-auto" aria-label="管理后台导航">
-            {TABS.map((tab) => (
-              <button
-                key={tab.path}
-                type="button"
-                onClick={() => navigate(tab.path)}
-                aria-current={tab.path === active ? 'page' : undefined}
-                className={`h-8 cursor-pointer rounded-lg px-3 text-[13px] font-medium whitespace-nowrap transition-colors ${
-                  tab.path === active
-                    ? 'bg-accent text-foreground'
-                    : 'text-muted-foreground hover:bg-accent hover:text-foreground'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </nav>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={signOut}
-            iconLeft={<LogOut aria-hidden="true" />}
-          >
-            退出
-          </Button>
         </div>
-      </header>
-      <main className="mx-auto max-w-[1240px] px-5 py-6">{page}</main>
+        <nav
+          className="flex gap-4 overflow-x-auto md:flex-col md:gap-3 md:overflow-visible"
+          aria-label={t('admin.nav')}
+        >
+          {NAV_GROUPS.map((group, groupIndex) => (
+            <div key={groupIndex} className="flex shrink-0 gap-1 md:flex-col">
+              {group.labelKey && (
+                <span className="hidden px-2.5 pt-3 pb-1 text-[12px] font-medium text-muted-foreground md:block">
+                  {t(group.labelKey)}
+                </span>
+              )}
+              {group.tabs.map(({ path, labelKey, Icon }) => (
+                <button
+                  key={path}
+                  type="button"
+                  onClick={() => navigate(path)}
+                  aria-current={path === active ? 'page' : undefined}
+                  className={`flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-md px-2.5 text-left text-[13.5px] font-medium whitespace-nowrap transition-colors ${
+                    path === active
+                      ? 'bg-accent text-foreground'
+                      : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }`}
+                >
+                  <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+                  {t(labelKey)}
+                </button>
+              ))}
+            </div>
+          ))}
+        </nav>
+        <div className="flex flex-col gap-2 md:mt-auto">
+          <AdminPrefs preference={themePreference} onSetTheme={onSetTheme} />
+          <div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={signOut}
+              iconLeft={<LogOut aria-hidden="true" />}
+            >
+              {t('admin.signOut')}
+            </Button>
+          </div>
+        </div>
+      </aside>
+      <main className="mx-auto w-full max-w-[2000px] min-w-0 flex-1 px-5 py-8 md:px-10">{page}</main>
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   )
 }
 
-function AdminLoginPage({ onLoggedIn }: { onLoggedIn: (username: string) => void }) {
+/** Appearance (system / light / dark) and language controls shared by the sidebar and login page. */
+function AdminPrefs({
+  preference,
+  onSetTheme,
+}: {
+  preference: ThemePreference
+  onSetTheme: (next: ThemePreference) => void
+}) {
+  const { locale, toggleLocale, t } = useI18n()
+  const options = [
+    { id: 'system', label: t('settings.appearanceSystem'), Icon: MonitorSmartphone },
+    { id: 'light', label: t('settings.appearanceLight'), Icon: Sun },
+    { id: 'dark', label: t('settings.appearanceDark'), Icon: Moon },
+  ] as const
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div
+        role="radiogroup"
+        aria-label={t('settings.appearance')}
+        className="grid grid-cols-3 gap-0.5 rounded-lg border border-border bg-muted/40 p-0.5"
+      >
+        {options.map(({ id, label, Icon }) => {
+          const selected = preference === id
+          return (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              aria-label={label}
+              title={label}
+              onClick={() => onSetTheme(id)}
+              className={`inline-flex h-7 cursor-pointer items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/35 ${
+                selected ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Icon aria-hidden="true" className="size-3.5" />
+            </button>
+          )
+        })}
+      </div>
+      <button
+        type="button"
+        aria-label={t('common.switchLanguage')}
+        onClick={toggleLocale}
+        className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg px-3 text-[14px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/35"
+      >
+        <Languages aria-hidden="true" className="size-4" />
+        {locale === 'zh' ? 'English' : '中文'}
+      </button>
+    </div>
+  )
+}
+
+function AdminLoginPage({
+  onLoggedIn,
+  themePreference,
+  onSetTheme,
+}: {
+  onLoggedIn: (username: string) => void
+  themePreference: ThemePreference
+  onSetTheme: (next: ThemePreference) => void
+}) {
+  const { t } = useI18n()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -129,7 +266,7 @@ function AdminLoginPage({ onLoggedIn }: { onLoggedIn: (username: string) => void
       const me = await adminApi.login(username.trim(), password)
       onLoggedIn(me.username)
     } catch (err) {
-      setError(isUnauthorized(err) ? '用户名或密码不正确' : errorMessage(err))
+      setError(isUnauthorized(err) ? t('admin.login.invalid') : errorMessage(err))
     } finally {
       setBusy(false)
     }
@@ -137,41 +274,44 @@ function AdminLoginPage({ onLoggedIn }: { onLoggedIn: (username: string) => void
 
   return (
     <main className="flex min-h-dvh items-center justify-center bg-background px-5">
-      <Card className="w-full max-w-[380px] gap-5 p-6">
-        <div className="flex flex-col items-center gap-3">
-          <BrandMark size={28} />
-          <h1 className="m-0 text-[17px] font-semibold tracking-tight">管理员登录</h1>
+      <div className="fixed top-3 right-3 w-40">
+        <AdminPrefs preference={themePreference} onSetTheme={onSetTheme} />
+      </div>
+      <Card className="w-full max-w-[420px] gap-4 p-6 shadow-none">
+        <div className="flex flex-col items-start gap-2.5">
+          <BrandMark size={22} />
+          <h1 className="m-0 text-[15px] leading-tight font-semibold tracking-tight">{t('admin.login.title')}</h1>
         </div>
-        <form className="flex flex-col gap-4" onSubmit={submit} noValidate>
+        <form className="flex flex-col gap-3" onSubmit={submit} noValidate>
           <TextField
-            label="管理员账号"
+            label={t('admin.login.username')}
             name="username"
             autoComplete="username"
             value={username}
             disabled={busy}
+            className="h-8"
             onChange={(event) => setUsername(event.target.value)}
           />
           <TextField
-            label="密码"
+            label={t('admin.login.password')}
             name="password"
             type="password"
             autoComplete="current-password"
             value={password}
             disabled={busy}
+            className="h-8"
             onChange={(event) => setPassword(event.target.value)}
           />
           {error && (
-            <p role="alert" className="m-0 text-[13px] text-destructive">
+            <p role="alert" className="m-0 text-[12.5px] text-destructive">
               {error}
             </p>
           )}
-          <Button type="submit" variant="primary" size="lg" loading={busy} disabled={busy}>
-            登录
+          <Button type="submit" variant="primary" size="base" loading={busy} disabled={busy} className="mt-1 h-8 w-full">
+            {t('admin.login.submit')}
           </Button>
         </form>
-        <p className="m-0 text-center text-[12px] text-muted-foreground">
-          管理员账号写在后端 config.yml 的 admin 段。
-        </p>
+        <p className="m-0 border-t border-border pt-3 text-[12px] leading-5 text-muted-foreground">{t('admin.login.hint')}</p>
       </Card>
     </main>
   )

@@ -18,8 +18,6 @@ server:
     - "http://127.0.0.1:5173"
   # HTTPS 部署时设为 true，会话 Cookie 加 Secure 标记（false）
   cookie_secure: false
-  # 演示模式总开关：是否允许演示登录与模拟抖音连接。生产环境设为 false（true）
-  demo_connect: true
   # 登录会话有效天数（30）
   session_ttl_days: 30
 

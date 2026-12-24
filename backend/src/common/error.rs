@@ -87,6 +87,7 @@ impl IntoResponse for ApiError {
                 )
             }
         };
+        let message = crate::common::locale::localize(&message);
         (status, Json(json!({ "error": message }))).into_response()
     }
 }

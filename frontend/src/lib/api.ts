@@ -1,8 +1,14 @@
 import axios, { AxiosError } from 'axios'
-import type { AppState, DouyinAccount, DouyinLoginMethod, User } from './types'
+import { getActiveLocale, translate } from './i18n'
+import type { TranslationKey } from './i18n'
+import type { AppState, DouyinAccount, User } from './types'
 
 const configuredBase = (__API_BASE_URL__ ?? '').trim()
 const BASE_URL = (configuredBase || '/api').replace(/\/+$/, '') || '/api'
+
+function t(key: TranslationKey, vars?: Record<string, string | number>): string {
+  return translate(getActiveLocale(), key, vars)
+}
 
 export class ApiError extends Error {
   status?: number
@@ -21,6 +27,12 @@ export const http = axios.create({
   headers: { Accept: 'application/json' },
 })
 
+// Tell the backend which language to use for error messages.
+http.interceptors.request.use((config) => {
+  config.headers.set('Accept-Language', getActiveLocale() === 'en' ? 'en' : 'zh-CN')
+  return config
+})
+
 http.interceptors.response.use(
   (response) => response,
   (error: AxiosError<{ error?: string }>) => {
@@ -32,9 +44,9 @@ http.interceptors.response.use(
         : undefined
     let message = serverMessage
     if (!message) {
-      if (error.code === 'ECONNABORTED') message = '请求超时，请稍后再试。'
-      else if (!error.response) message = '无法连接到后端服务，请确认后端已启动。'
-      else message = `请求失败（HTTP ${status ?? '?'}）`
+      if (error.code === 'ECONNABORTED') message = t('error.timeout')
+      else if (!error.response) message = t('error.network')
+      else message = t('error.http', { status: status ?? '?' })
     }
     return Promise.reject(new ApiError(message, status))
   },
@@ -43,7 +55,7 @@ http.interceptors.response.use(
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message
   if (error instanceof Error) return error.message
-  return '请求失败，请稍后再试。'
+  return t('error.generic')
 }
 
 export function isUnauthorized(error: unknown): boolean {
@@ -56,8 +68,6 @@ export interface Health {
   version: string
   signer: boolean
   signer_bdms?: string | null
-  demo_connect: boolean
-  emailCodeRequired?: boolean
 }
 
 export interface QrStatus {
@@ -175,8 +185,6 @@ export const api = {
   retryDelivery: (id: string) =>
     data<AppState>(http.post(`/deliveries/${encodeURIComponent(id)}/retry`)),
 
-  demoConnect: (method: DouyinLoginMethod, nickname?: string) =>
-    data<AppState>(http.post('/douyin/demo-connect', { method, nickname })),
   disconnectDouyin: () => data<AppState>(http.delete('/douyin')),
   passwordLogin: (payload: { account: string; password: string }) =>
     data<AppState>(http.post('/douyin/password', payload)),

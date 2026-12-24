@@ -9,7 +9,6 @@ import {
 import type { DouyinAccount, Schedule, Spark, SparkTone } from '../lib/types'
 import { api, errorMessage } from '../lib/api'
 import type { DouyinChat } from '../lib/api'
-import { allDays, sparkCandidates } from '../lib/seed'
 import { isValidTime, nowMs, uid } from '../lib/format'
 import { useI18n } from '../lib/i18n'
 import { Modal } from './Modal'
@@ -108,7 +107,7 @@ function AddSparkForm({
       id: uid('schedule'),
       sparkId: spark.id,
       time,
-      days: allDays(),
+      days: [0, 1, 2, 3, 4, 5, 6],
       messages: [message.trim()],
       enabled: true,
       nextIndex: 0,
@@ -305,8 +304,8 @@ export function AddSparkModal({
   douyin: DouyinAccount | null
   onAdd: (spark: Spark, schedule: Schedule) => void
 }) {
-  const { locale, t } = useI18n()
-  const isReal = Boolean(douyin && !douyin.isDemo)
+  const { t } = useI18n()
+  const isReal = Boolean(douyin)
   const [reloadKey, setReloadKey] = useState(0)
   const requestKey = isReal && open ? `${douyin?.connectedAt ?? 0}:${reloadKey}` : ''
   const [result, setResult] = useState<{
@@ -337,8 +336,6 @@ export function AddSparkModal({
 
   if (!open) return null
 
-  const existingNames = new Set(sparks.map((spark) => spark.name))
-  const existingIds = new Set(sparks.map((spark) => spark.douyinId).filter(Boolean))
   const existingConversations = new Set(
     sparks.map((spark) => spark.conversationId).filter(Boolean),
   )
@@ -359,17 +356,7 @@ export function AddSparkModal({
           preview: chat.lastMessage,
           streak: chat.streakDays,
         }))
-    : sparkCandidates(locale)
-        .filter(
-          (candidate) =>
-            !existingNames.has(candidate.name) && !existingIds.has(candidate.douyinId),
-        )
-        .map((candidate) => ({
-          key: `seed-${candidate.douyinId}`,
-          name: candidate.name,
-          douyinId: candidate.douyinId,
-          tone: candidate.tone,
-        }))
+    : []
 
   const hasCandidates = isReal
     ? !loading && !loadError && candidates.length > 0

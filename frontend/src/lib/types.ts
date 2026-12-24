@@ -60,8 +60,6 @@ export interface DouyinAccount {
   connectedAt: number
   /** Douyin profile picture URL, when the login returned one. */
   avatar?: string
-  /** Simulated connection created by the backend's demo mode. */
-  isDemo?: boolean
 }
 
 export interface Prefs {

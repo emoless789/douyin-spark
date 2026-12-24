@@ -122,19 +122,10 @@ function TopbarControls({
       <Link
         to="/settings#spark-account"
         aria-label={t('account.openSpark', { name: user.name })}
-        title={t('account.openSpark', { name: user.name })}
+        title={user.name}
         className="-mx-1.5 flex items-center gap-2.5 rounded-md px-1.5 py-1 no-underline transition-colors hover:bg-accent outline-none focus-visible:ring-2 focus-visible:ring-ring/35"
       >
-        <Avatar name={user.name} tone="moss" size={30} />
-        <span className="min-w-0 leading-tight">
-          <span className="flex items-center gap-1.5">
-            <span className="block truncate text-[13px] font-medium text-foreground">{user.name}</span>
-            <span className="hidden rounded border border-border bg-muted px-1 text-[10px] leading-4 font-medium text-muted-foreground xl:inline">
-              {t('account.sparkProfile')}
-            </span>
-          </span>
-          <span className="block max-w-[220px] truncate text-[12px] leading-4 text-secondary-foreground">{user.email}</span>
-        </span>
+        <span className="block max-w-[220px] truncate text-[13px] font-medium text-foreground">{user.name}</span>
       </Link>
       <button
         type="button"
