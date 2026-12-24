@@ -1,11 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Languages, Moon, Sun } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { Theme } from '../lib/hooks'
 import { useI18n } from '../lib/i18n'
 import { EASE_IN, EASE_OUT, SPRING_POP, fadeUpItem, staggerContainer } from '../lib/motion'
-import { errorMessage } from '../lib/api'
+import { api, errorMessage } from '../lib/api'
 import type { AuthInput } from '../lib/useWorkspace'
 import { BrandMark, Button, PasswordToggle } from '../components/ui'
 import { Input } from '../components/ui/input'
@@ -17,6 +17,7 @@ interface FieldErrors {
   name?: string
   email?: string
   password?: string
+  code?: string
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -40,6 +41,53 @@ export function AuthPage({
   const [notice, setNotice] = useState('')
   const [noticeIsError, setNoticeIsError] = useState(false)
   const [busy, setBusy] = useState<'form' | null>(null)
+  const [code, setCode] = useState('')
+  const [codeRequired, setCodeRequired] = useState(false)
+  const [cooldown, setCooldown] = useState(0)
+  const [sendingCode, setSendingCode] = useState(false)
+  const needsCode = mode === 'register' && codeRequired
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .health()
+      .then((health) => {
+        if (!cancelled) setCodeRequired(Boolean(health.emailCodeRequired))
+      })
+      .catch(() => {
+        // Without health info the form simply does not ask for a code.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const timer = window.setTimeout(() => setCooldown((value) => value - 1), 1000)
+    return () => window.clearTimeout(timer)
+  }, [cooldown])
+
+  const sendCode = async () => {
+    const address = email.trim()
+    if (!EMAIL_RE.test(address)) {
+      setErrors((prev) => ({ ...prev, email: t('auth.errEmailInvalid') }))
+      return
+    }
+    setSendingCode(true)
+    setNotice('')
+    setNoticeIsError(false)
+    try {
+      await api.sendEmailCode(address)
+      setCooldown(60)
+      setNotice(t('auth.codeSent'))
+    } catch (error) {
+      setNotice(errorMessage(error))
+      setNoticeIsError(true)
+    } finally {
+      setSendingCode(false)
+    }
+  }
 
   const clearNotice = () => {
     if (notice) {
@@ -61,7 +109,10 @@ export function AuthPage({
   const canSubmit =
     mode === 'login'
       ? email.trim().length > 0 && password.length > 0
-      : name.trim().length > 0 && email.trim().length > 0 && password.length > 0
+      : name.trim().length > 0 &&
+        email.trim().length > 0 &&
+        password.length > 0 &&
+        (!needsCode || code.trim().length === 6)
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
@@ -73,6 +124,7 @@ export function AuthPage({
     else if (!EMAIL_RE.test(trimmedEmail)) nextErrors.email = t('auth.errEmailInvalid')
     if (!password) nextErrors.password = t('auth.errPasswordRequired')
     else if (password.length < 6) nextErrors.password = t('auth.errPasswordShort')
+    if (needsCode && !/^\d{6}$/.test(code.trim())) nextErrors.code = t('auth.errCode')
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return
 
@@ -85,6 +137,7 @@ export function AuthPage({
         name: mode === 'register' ? name.trim() : undefined,
         email: trimmedEmail,
         password,
+        code: needsCode ? code.trim() : undefined,
       })
     } catch (error) {
       setNotice(errorMessage(error))
@@ -205,6 +258,43 @@ export function AuthPage({
             )}
           </div>
 
+          {needsCode && (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="auth-code">{t('auth.codeLabel')}</Label>
+              <div className="flex gap-2">
+                <Input
+                  id="auth-code"
+                  name="code"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder={t('auth.codePlaceholder')}
+                  maxLength={6}
+                  value={code}
+                  disabled={busy !== null}
+                  aria-invalid={errors.code ? true : undefined}
+                  className="px-3"
+                  onChange={(event) => {
+                    setCode(event.target.value.replace(/\D/g, ''))
+                    if (errors.code) setErrors((prev) => ({ ...prev, code: undefined }))
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={sendCode}
+                  disabled={sendingCode || cooldown > 0 || busy !== null}
+                  className="h-9 shrink-0 cursor-pointer rounded-lg border border-border bg-card px-3 text-[13px] font-medium whitespace-nowrap text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {cooldown > 0 ? t('auth.resendIn', { count: cooldown }) : t('auth.getCode')}
+                </button>
+              </div>
+              {errors.code && (
+                <p role="alert" className="m-0 text-[12.5px] text-destructive">
+                  {errors.code}
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <Label htmlFor="auth-password">{t('auth.passwordLabel')}</Label>
@@ -293,7 +383,7 @@ export function AuthPage({
         <motion.p variants={fadeUpItem} className="mt-6 text-center text-[12.5px] text-muted-foreground">
           {t('auth.help')}
           <a
-            href="mailto:support@huozhong.app"
+            href="mailto:support@spark.app"
             className="rounded-sm text-foreground/90 underline underline-offset-[3px] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/35"
           >
             {t('auth.contact')}

@@ -1,0 +1,6 @@
+/target
+/.probe
+/data
+# Stray/secret-bearing local files must never be committed.
+/config.yml
+/log

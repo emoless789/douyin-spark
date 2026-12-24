@@ -1,0 +1,306 @@
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+/// The one configuration file, looked up relative to the working directory
+/// (`backend/` when running from there). Configuration is never read from
+/// environment variables; every setting lives in this file.
+pub const DEFAULT_CONFIG_FILE: &str = "config.yml";
+
+/// Shape of `config.yml`. Every key is optional and falls back to a built-in
+/// default. Unknown keys are ignored, so the file also carries the `admin`
+/// block (written by the backend) and the settings of the signer and frontend.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct FileConfig {
+    pub server: ServerSection,
+    pub database: DatabaseSection,
+    pub douyin: DouyinSection,
+    pub signer: SignerSection,
+    pub scheduler: SchedulerSection,
+    pub storage: StorageSection,
+    pub log: LogSection,
+    pub probe: ProbeSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ServerSection {
+    /// Listen address, e.g. `127.0.0.1:8787`.
+    pub bind: Option<String>,
+    /// Origins allowed to send credentials (CORS).
+    pub cors_origins: Option<Vec<String>>,
+    /// Adds the `Secure` flag to the session cookie (for HTTPS deployments).
+    pub cookie_secure: Option<bool>,
+    /// Allows the simulated Douyin connection and demo login endpoints.
+    pub demo_connect: Option<bool>,
+    /// Login session lifetime in days.
+    pub session_ttl_days: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DatabaseSection {
+    /// PostgreSQL connection string, e.g. `postgres://user:pass@host:5432/dbname`. Required.
+    pub url: Option<String>,
+    /// Server used by the integration tests; each test gets its own schema there.
+    pub test_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DouyinSection {
+    /// Douyin web origin for JSON / signed requests (profile lookup etc.).
+    pub web_base: Option<String>,
+    /// Douyin IM API origin (`imapi.douyin.com`); point it at a mock for tests.
+    pub imapi_base: Option<String>,
+}
+
+/// Settings of the signing sidecar. `url` is what the backend calls; the other
+/// keys are read by the signer process itself (`signature/`, same file).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SignerSection {
+    /// Base URL the backend uses to reach the signer.
+    pub url: Option<String>,
+    /// Address the signer listens on.
+    pub host: Option<String>,
+    /// Port the signer listens on.
+    pub port: Option<u16>,
+    /// Bearer token. Empty disables auth. The backend sends the same value.
+    pub token: Option<String>,
+    /// Browser ticket-guard material (JSON). Empty disables it.
+    pub guard_key_file: Option<PathBuf>,
+    /// User-Agent used for signatures. Empty uses the built-in Chrome UA.
+    pub ua: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SchedulerSection {
+    /// Whether the background scheduled-send loop runs.
+    pub enabled: Option<bool>,
+    /// Polling interval in seconds (minimum 1).
+    pub interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct StorageSection {
+    /// Where the Douyin device identity (`s_v_web_id` / `ttwid`) is persisted.
+    pub device_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct LogSection {
+    /// `tracing` filter directives, e.g. `info,tower_http=warn`.
+    pub filter: Option<String>,
+    /// `auto` (colors on a terminal), `always` or `never`.
+    pub color: Option<String>,
+}
+
+/// Debugging switches of the `probe` tool (`src/bin/probe.rs`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProbeSection {
+    /// Path of a saved identity-token JSON to load instead of fetching a new one.
+    pub identity_token_file: Option<String>,
+    /// Write the prepared identity request and exit.
+    pub prepare_identity_only: bool,
+    /// Write the prepared send request and exit.
+    pub prepare_only: bool,
+    /// Dump the send request body and URL to `.probe/`.
+    pub dump: bool,
+    /// Print what would be sent without sending it.
+    pub dry_run: bool,
+}
+
+/// Runtime configuration, read once at startup from `config.yml`.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub bind_addr: String,
+    pub database_url: String,
+    pub signer_url: String,
+    pub signer_token: Option<String>,
+    /// Douyin web origin used for JSON/signed requests (profile lookup etc.).
+    pub douyin_web_base: String,
+    /// Douyin IM API origin (`imapi.douyin.com`); overridable for tests.
+    pub douyin_imapi_base: String,
+    pub cors_origins: Vec<String>,
+    pub cookie_secure: bool,
+    pub device_path: PathBuf,
+    /// Allows `POST /api/douyin/demo-connect` (simulated Douyin connection).
+    pub demo_connect: bool,
+    pub scheduler_enabled: bool,
+    pub scheduler_interval_secs: u64,
+    pub session_ttl_secs: i64,
+}
+
+/// Reads `config.yml` from the working directory. A missing or empty file is
+/// not an error (every key has a default), but a file that fails to parse is.
+pub fn load_file() -> Result<FileConfig> {
+    load_file_at(Path::new(DEFAULT_CONFIG_FILE))
+}
+
+pub fn load_file_at(path: &Path) -> Result<FileConfig> {
+    if !path.exists() {
+        return Ok(FileConfig::default());
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read config file {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(FileConfig::default());
+    }
+    serde_yaml_ng::from_str(&raw)
+        .with_context(|| format!("failed to parse config file {}", path.display()))
+}
+
+/// Database for the integration tests: `database.test_url`, or the local default.
+pub fn test_database_url() -> String {
+    load_file()
+        .expect("read config.yml")
+        .database
+        .test_url
+        .and_then(|url| trimmed(Some(&url)))
+        .unwrap_or_else(|| "postgres://postgres:postgres@127.0.0.1:5432/postgres".to_string())
+}
+
+fn default_data_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data")
+}
+
+/// Trimmed value, or `None` when missing or blank.
+fn trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn base_url(value: Option<&str>, default: &str) -> String {
+    trimmed(value)
+        .unwrap_or_else(|| default.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+impl Config {
+    /// Builds the runtime configuration from a parsed `config.yml`.
+    pub fn from_file(file: &FileConfig) -> Result<Self> {
+        let Some(database_url) = trimmed(file.database.url.as_deref()) else {
+            bail!(
+                "database URL is not configured: set `database.url` in {DEFAULT_CONFIG_FILE}"
+            )
+        };
+
+        let cors_origins = match &file.server.cors_origins {
+            Some(list) => list
+                .iter()
+                .map(|origin| origin.trim().to_string())
+                .filter(|origin| !origin.is_empty())
+                .collect(),
+            None => vec![
+                "http://localhost:5173".to_string(),
+                "http://127.0.0.1:5173".to_string(),
+            ],
+        };
+
+        let session_ttl_days = file.server.session_ttl_days.filter(|v| *v > 0).unwrap_or(30);
+
+        Ok(Self {
+            bind_addr: trimmed(file.server.bind.as_deref())
+                .unwrap_or_else(|| "127.0.0.1:8787".to_string()),
+            database_url,
+            signer_url: base_url(file.signer.url.as_deref(), "http://127.0.0.1:8790"),
+            signer_token: trimmed(file.signer.token.as_deref()),
+            douyin_web_base: base_url(file.douyin.web_base.as_deref(), "https://www.douyin.com"),
+            douyin_imapi_base: base_url(file.douyin.imapi_base.as_deref(), "https://imapi.douyin.com"),
+            cors_origins,
+            cookie_secure: file.server.cookie_secure.unwrap_or(false),
+            device_path: file
+                .storage
+                .device_path
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| default_data_dir().join("device.json")),
+            demo_connect: file.server.demo_connect.unwrap_or(true),
+            scheduler_enabled: file.scheduler.enabled.unwrap_or(true),
+            scheduler_interval_secs: file.scheduler.interval_secs.filter(|v| *v >= 1).unwrap_or(15),
+            session_ttl_secs: session_ttl_days * 86_400,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(yaml: &str) -> FileConfig {
+        serde_yaml_ng::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn parses_database_url_from_yaml() {
+        let file = parse("database:\n  url: \"postgres://u:p@db:5432/x\"\nunrelated:\n  key: 1\n");
+        assert_eq!(file.database.url.as_deref(), Some("postgres://u:p@db:5432/x"));
+    }
+
+    #[test]
+    fn empty_file_has_no_database_url() {
+        let file = parse("server:\n  bind: \"0.0.0.0:80\"\n");
+        assert!(file.database.url.is_none());
+    }
+
+    #[test]
+    fn missing_file_loads_as_empty() {
+        let path = std::env::temp_dir().join("douyin-fire-no-such-config.yml");
+        let _ = std::fs::remove_file(&path);
+        assert!(load_file_at(&path).unwrap().database.url.is_none());
+    }
+
+    #[test]
+    fn missing_url_is_an_error() {
+        let err = Config::from_file(&FileConfig::default()).unwrap_err();
+        assert!(err.to_string().contains("database.url"));
+    }
+
+    #[test]
+    fn url_is_trimmed_and_defaults_apply() {
+        let file = parse("database:\n  url: \"  postgres://from-file  \"\n");
+        let cfg = Config::from_file(&file).unwrap();
+        assert_eq!(cfg.database_url, "postgres://from-file");
+        assert_eq!(cfg.bind_addr, "127.0.0.1:8787");
+        assert_eq!(cfg.signer_url, "http://127.0.0.1:8790");
+        assert!(cfg.signer_token.is_none());
+        assert!(cfg.demo_connect);
+        assert!(!cfg.cookie_secure);
+        assert_eq!(cfg.scheduler_interval_secs, 15);
+        assert_eq!(cfg.session_ttl_secs, 30 * 86_400);
+    }
+
+    #[test]
+    fn every_section_is_read_from_the_file() {
+        let file = parse(
+            "server:\n  bind: \"0.0.0.0:9000\"\n  cors_origins: [\"https://a.example\"]\n  cookie_secure: true\n  demo_connect: false\n  session_ttl_days: 7\n\
+             database:\n  url: \"postgres://x\"\n\
+             douyin:\n  web_base: \"https://web.example/\"\n  imapi_base: \"https://im.example\"\n\
+             signer:\n  url: \"http://sig:9999/\"\n  token: \" secret \"\n\
+             scheduler:\n  enabled: false\n  interval_secs: 30\n\
+             storage:\n  device_path: \"/var/spark/device.json\"\n",
+        );
+        let cfg = Config::from_file(&file).unwrap();
+        assert_eq!(cfg.bind_addr, "0.0.0.0:9000");
+        assert_eq!(cfg.cors_origins, vec!["https://a.example".to_string()]);
+        assert!(cfg.cookie_secure);
+        assert!(!cfg.demo_connect);
+        assert_eq!(cfg.session_ttl_secs, 7 * 86_400);
+        assert_eq!(cfg.douyin_web_base, "https://web.example");
+        assert_eq!(cfg.douyin_imapi_base, "https://im.example");
+        assert_eq!(cfg.signer_url, "http://sig:9999");
+        assert_eq!(cfg.signer_token.as_deref(), Some("secret"));
+        assert!(!cfg.scheduler_enabled);
+        assert_eq!(cfg.scheduler_interval_secs, 30);
+        assert_eq!(cfg.device_path, PathBuf::from("/var/spark/device.json"));
+    }
+}

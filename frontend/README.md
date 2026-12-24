@@ -10,7 +10,7 @@
 - **主题色**：`oklch(84.5% 0.143 164.978)`（emerald-400）与 `oklch(70.4% 0.14 182.503)`（teal-500）成对使用——浅色主色取 teal-500、焦点环与渐变起点取 emerald-400，深色主色切换为 emerald-400；主按钮使用纯色主色（不渐变）；品牌标志与 Toast 进度条使用二者渐变，渐变上用深墨绿 `text-teal-950` 保证对比度。
 - **产品色**：余烬橙只出现在「火花」语义上（连续天数、火花图标），不扩散为第二个主色。
 - **字体**：英文使用 Segoe UI，中文使用微软雅黑（Microsoft YaHei），时间与数字统一 `tabular-nums`；不再加载自托管 Web 字体。
-- **国际化**：内置中英文 i18n（`src/lib/i18n.tsx`），语言存于 `localStorage` 的 `huozhong.locale`，默认跟随浏览器语言；可在侧边栏、登录页、引导页与设置页切换。
+- **国际化**：内置中英文 i18n（`src/lib/i18n.tsx`），语言存于 `localStorage` 的 `spark.locale`，默认跟随浏览器语言；可在侧边栏、登录页、引导页与设置页切换。
 - **可访问性**：键盘焦点统一 emerald-400 焦点环（`ring-ring/50`）；弹窗打开时背景 `inert`、Esc 可关闭、焦点陷阱与焦点归还；二维码倒计时不进入 `aria-live`，只播报状态变化。
 - **记忆点**：今日值守页顶部的概览卡片，直接给出下一次发送时间、倒计时、收件人、轮换文案与今日统计，不加装饰性图表。
 - **克制**：一个视图只有一个主按钮；卡片只做一层表面提升；常规动效 ≤ 250ms，并完整响应 `prefers-reduced-motion`。
@@ -30,7 +30,7 @@
 | `#/settings` 系统设置 | 火种平台 Profile（与抖音账号互相独立的平台登录账号）、首页提醒偏好、语言、深色模式、退出登录。顶栏火种账号入口前往平台 Profile。 |
 | 弹窗 | 通用 `Modal`：焦点陷阱、Esc 关闭、遮罩点击关闭、关闭后焦点归还、滚动锁定。移动端导航为抽屉。 |
 
-数据由 axum 后端（PostgreSQL）持久化：演示账号带一份示例种子（5 位好友、4 个启用计划、1 个暂停计划、最近 6 天的发送记录），新注册账号从空数据开始；主题与语言仍存于 `localStorage`（`theme` / `huozhong.locale`）。
+数据由 axum 后端（PostgreSQL）持久化：演示账号带一份示例种子（5 位好友、4 个启用计划、1 个暂停计划、最近 6 天的发送记录），新注册账号从空数据开始；主题与语言仍存于 `localStorage`（`theme` / `spark.locale`）。
 
 ## 本地运行
 
@@ -72,7 +72,7 @@ npm run build
 - 认证：`POST /api/auth/register`、`/login`、`/demo` 由后端设置 HttpOnly 会话 Cookie `hz_session`；`POST /api/auth/logout` 清除。
 - 工作区：`GET /api/workspace` 初始化并每 10 秒轮询；`PATCH /api/workspace/profile`、`/prefs`；`POST /api/sparks`；`PUT /api/schedules/{id}`；`POST /api/schedules/{id}/toggle`、`/send`；`POST /api/deliveries/{id}/retry`。每个变更接口返回完整的最新 `AppState`。
 - 抖音连接：`GET /api/health` 判断签名 sidecar 是否可用；真实扫码 `POST /api/douyin/qr` → 轮询 `GET /api/douyin/qr/status` → 图片 `GET /api/douyin/qr/image`；密码登录 `POST /api/douyin/password`；演示连接 `POST /api/douyin/demo-connect`；断开 `DELETE /api/douyin`。
-- 开发代理：`vite.config.ts` 将 `/api` 代理到 `VITE_API_PROXY_TARGET`（默认 `http://127.0.0.1:8787`）。如前后端不同源，可设置 `VITE_API_BASE_URL` 为绝对地址（例如 `https://api.example.com/api`），同时保证会话 Cookie 可随请求发送。
+- 开发代理：`vite.config.ts` 将 `/api` 代理到 `frontend.proxy_target`（默认 `http://127.0.0.1:8787`）。如前后端不同源，可在 `backend/config.yml` 的 `frontend.api_base_url` 中填写绝对地址（例如 `https://api.example.com/api`），同时保证会话 Cookie 可随请求发送。前端配置统一写在 `backend/config.yml` 的 `frontend` 段，不使用环境变量或 `.env` 文件。
 
 ## 前端数据边界
 

@@ -1,12 +1,41 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { defineConfig, loadEnv } from 'vite'
+import { parse } from 'yaml'
+import { defineConfig } from 'vite'
+
+// All settings live in backend/config.yml, the one configuration file shared
+// with the backend and the signer. Environment variables and .env files are not
+// used. Only the `frontend` section is read here.
+const CONFIG_PATH = path.resolve(import.meta.dirname, '../backend/config.yml')
+const DEFAULT_PROXY_TARGET = 'http://127.0.0.1:8787'
+
+interface FrontendSettings {
+  apiBaseUrl: string
+  proxyTarget: string
+}
+
+function loadFrontendSettings(): FrontendSettings {
+  const raw = fs.existsSync(CONFIG_PATH) ? fs.readFileSync(CONFIG_PATH, 'utf8') : ''
+  const doc = (raw.trim() ? parse(raw) : null) as Record<string, unknown> | null
+  const section = (doc?.frontend ?? {}) as { api_base_url?: unknown; proxy_target?: unknown }
+  const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
+  return {
+    apiBaseUrl: text(section.api_base_url),
+    proxyTarget: text(section.proxy_target) || DEFAULT_PROXY_TARGET,
+  }
+}
 
 // https://vite.dev/config/
-export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), '')
-  const apiTarget = env.VITE_API_PROXY_TARGET?.trim() || 'http://127.0.0.1:8787'
+export default defineConfig(() => {
+  const settings = loadFrontendSettings()
+  const proxy = {
+    '/api': {
+      target: settings.proxyTarget,
+      changeOrigin: true,
+    },
+  }
   return {
     plugins: [react(), tailwindcss()],
     resolve: {
@@ -14,21 +43,11 @@ export default defineConfig(({ mode }) => {
         '@': path.resolve(import.meta.dirname, './src'),
       },
     },
-    server: {
-      proxy: {
-        '/api': {
-          target: apiTarget,
-          changeOrigin: true,
-        },
-      },
+    // Baked into the bundle; `frontend.api_base_url` empty means same-origin `/api`.
+    define: {
+      __API_BASE_URL__: JSON.stringify(settings.apiBaseUrl),
     },
-    preview: {
-      proxy: {
-        '/api': {
-          target: apiTarget,
-          changeOrigin: true,
-        },
-      },
-    },
+    server: { proxy },
+    preview: { proxy },
   }
 })

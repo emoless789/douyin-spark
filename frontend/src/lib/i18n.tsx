@@ -4,7 +4,7 @@ import type { ReactNode } from 'react'
 
 export type Locale = 'zh' | 'en'
 
-const STORAGE_KEY = 'huozhong.locale'
+const STORAGE_KEY = 'spark.locale'
 
 const zh = {
   // 通用
@@ -47,9 +47,9 @@ const zh = {
   'nav.account': '火种账号：{name}',
   'account.manage': '账号管理',
   'account.notConnected': '尚未连接抖音账号，点击前往连接',
-  'account.huozhongProfile': '火种平台 Profile',
+  'account.sparkProfile': '火种平台 Profile',
   'account.douyin': '抖音账号',
-  'account.openHuozhong': '火种平台 Profile：{name}，前往账号管理',
+  'account.openSpark': '火种平台 Profile：{name}，前往账号管理',
 
   // 登录 / 注册
   'auth.titleLogin': '登录火种',
@@ -82,6 +82,12 @@ const zh = {
   'auth.errEmailInvalid': '邮箱格式好像不太对',
   'auth.errPasswordRequired': '请输入密码',
   'auth.errPasswordShort': '密码至少需要 6 位',
+  'auth.codeLabel': '邮箱验证码',
+  'auth.codePlaceholder': '6 位数字',
+  'auth.getCode': '获取验证码',
+  'auth.resendIn': '{count} 秒后重发',
+  'auth.codeSent': '验证码已发送，请查收邮件（10 分钟内有效）',
+  'auth.errCode': '请输入 6 位数字验证码',
   'auth.demoName': '林夏',
 
   // 引导页
@@ -567,9 +573,9 @@ const en: Record<TranslationKey, string> = {
   'common.adjustPlan': 'Edit schedule',
   'common.days': 'days',
 
-  'meta.title': 'Huozhong · Douyin streak auto-keeper',
-  'meta.description': 'Huozhong automatically sends daily greetings to your Douyin friends on time, keeping your chat streaks alive.',
-  'brand.name': 'Huozhong',
+  'meta.title': 'Spark · Douyin streak auto-keeper',
+  'meta.description': 'Spark automatically sends daily greetings to your Douyin friends on time, keeping your chat streaks alive.',
+  'brand.name': 'Spark',
   'brand.tagline': 'Douyin streak auto-keeper',
   'nav.today': 'Overview',
   'nav.sparks': 'Streak friends',
@@ -585,15 +591,15 @@ const en: Record<TranslationKey, string> = {
   'nav.menu': 'Navigation menu',
   'nav.skip': 'Skip to main content',
   'nav.logout': 'Sign out',
-  'nav.account': 'Huozhong account: {name}',
+  'nav.account': 'Spark account: {name}',
   'account.manage': 'Account management',
   'account.notConnected': 'No Douyin account connected. Open to connect one.',
-  'account.huozhongProfile': 'Huozhong Profile',
+  'account.sparkProfile': 'Spark Profile',
   'account.douyin': 'Douyin account',
-  'account.openHuozhong': 'Huozhong Profile: {name} — open account management',
+  'account.openSpark': 'Spark Profile: {name} — open account management',
 
-  'auth.titleLogin': 'Sign in to Huozhong',
-  'auth.titleRegister': 'Create your Huozhong account',
+  'auth.titleLogin': 'Sign in to Spark',
+  'auth.titleRegister': 'Create your Spark account',
   'auth.noAccount': "Don't have an account? ",
   'auth.haveAccount': 'Already have an account? ',
   'auth.registerNow': 'Sign up now',
@@ -610,7 +616,7 @@ const en: Record<TranslationKey, string> = {
   'auth.passwordPlaceholderRegister': 'At least 6 characters',
   'auth.submitLogin': 'Continue',
   'auth.submitRegister': 'Create account & continue',
-  'auth.termsPrefix': 'By continuing, you agree to Huozhong\'s ',
+  'auth.termsPrefix': 'By continuing, you agree to Spark\'s ',
   'auth.termsAnd': ' and ',
   'auth.termsSuffix': '.',
   'auth.termsLink': 'Terms of Service',
@@ -622,6 +628,12 @@ const en: Record<TranslationKey, string> = {
   'auth.errEmailInvalid': "That email doesn't look right",
   'auth.errPasswordRequired': 'Please enter your password',
   'auth.errPasswordShort': 'Password must be at least 6 characters',
+  'auth.codeLabel': 'Email code',
+  'auth.codePlaceholder': '6 digits',
+  'auth.getCode': 'Get code',
+  'auth.resendIn': 'Resend in {count}s',
+  'auth.codeSent': 'Code sent. Check your inbox (valid for 10 minutes).',
+  'auth.errCode': 'Enter the 6-digit code',
   'auth.demoName': 'Lin Xia',
 
   'onboarding.step1Title': 'Connect your Douyin account',
@@ -630,13 +642,13 @@ const en: Record<TranslationKey, string> = {
   'onboarding.step2Desc': 'Choose the streaks you never want to lose and put their chats on one timeline.',
   'onboarding.step3Title': 'Set times and messages',
   'onboarding.step3Desc': 'Greetings go out on time every day with rotating messages. Pause anytime.',
-  'onboarding.welcome': 'Welcome to Huozhong, {name}',
+  'onboarding.welcome': 'Welcome to Spark, {name}',
   'onboarding.headline1': 'Connect your Douyin first,',
   'onboarding.headline2': "we'll handle the rest.",
   'onboarding.desc':
-    'Huozhong only works once you authorize it. After connecting, pick a friend whose streak you want to keep and set a daily send time.',
+    'Spark only works once you authorize it. After connecting, pick a friend whose streak you want to keep and set a daily send time.',
   'onboarding.note':
-    'Huozhong only sends messages using the times and texts you set. You can pause any friend\'s schedule or disconnect in Settings at any time.',
+    'Spark only sends messages using the times and texts you set. You can pause any friend\'s schedule or disconnect in Settings at any time.',
   'onboarding.cardTitle': 'Connect your Douyin account',
   'onboarding.cardDesc': 'Choose a sign-in method to authorize and start guarding.',
   'onboarding.cta': 'Open dashboard',
@@ -858,7 +870,7 @@ const en: Record<TranslationKey, string> = {
   'today.viewHistory': 'View history',
   'today.emptyTitle': 'No greetings scheduled for today',
   'today.emptyDesc':
-    'Set a time for a friend in Schedules and Huozhong will send the greeting automatically.',
+    'Set a time for a friend in Schedules and Spark will send the greeting automatically.',
   'today.emptyAction': 'Schedule a greeting',
   'today.sendEarlyAria': 'Send early to {name}',
   'today.sendNow': 'Send now',
@@ -875,7 +887,7 @@ const en: Record<TranslationKey, string> = {
     'Keep it natural: one message per friend per day, rotating automatically. Retry failed messages from the queue or history.',
 
   'sparks.title': 'Streak friends',
-  'sparks.subtitle': 'Keep the streaks you care about here — Huozhong watches over them every day.',
+  'sparks.subtitle': 'Keep the streaks you care about here — Spark watches over them every day.',
   'sparks.filterAll': 'All',
   'sparks.filterActive': 'Active',
   'sparks.filterPaused': 'Paused',
@@ -905,7 +917,7 @@ const en: Record<TranslationKey, string> = {
 
   'schedules.title': 'Schedules',
   'schedules.subtitle':
-    'Plan a daily greeting for each friend. Huozhong rotates your messages in order and delivers them on time.',
+    'Plan a daily greeting for each friend. Spark rotates your messages in order and delivers them on time.',
   'schedules.tip':
     'We recommend preparing 3+ messages per friend to avoid repeating every day. Send days and times use your device’s local timezone.',
   'schedules.emptyTitle': 'No schedules yet',
@@ -951,11 +963,11 @@ const en: Record<TranslationKey, string> = {
 
   'settings.title': 'System settings',
   'settings.subtitle':
-    'Your Huozhong platform account profile, plus notification, language and appearance settings. Your Douyin account is managed separately on the Douyin account page.',
-  'settings.profileTitle': 'Huozhong Profile',
+    'Your Spark platform account profile, plus notification, language and appearance settings. Your Douyin account is managed separately on the Douyin account page.',
+  'settings.profileTitle': 'Spark Profile',
   'settings.profileBadge': 'Platform sign-in',
   'settings.profileDesc':
-    'This is the account you sign in to Huozhong with. It is not the same as the Douyin account used for sending.',
+    'This is the account you sign in to Spark with. It is not the same as the Douyin account used for sending.',
   'settings.nameLabel': 'Name',
   'settings.emailLabel': 'Email',
   'settings.errName': "Name can't be empty",
@@ -963,7 +975,7 @@ const en: Record<TranslationKey, string> = {
   'settings.errEmailInvalid': "That email doesn't look right",
   'settings.nameHint': 'Your name appears in the greeting on the home page.',
   'settings.saveChanges': 'Save changes',
-  'settings.toastProfileSaved': 'Huozhong account updated',
+  'settings.toastProfileSaved': 'Spark account updated',
   'settings.securityTitle': 'Account security',
   'settings.securityDesc': 'After changing your password you stay signed in on this device. Every other device is signed out.',
   'settings.currentPassword': 'Current password',
@@ -976,22 +988,22 @@ const en: Record<TranslationKey, string> = {
   'settings.changePassword': 'Change password',
   'settings.toastPasswordChanged': 'Password updated. Other devices need to sign in again.',
   'settings.deleteTitle': 'Delete account',
-  'settings.deleteDesc': 'Permanently deletes your Huozhong account, plans, delivery history and saved Douyin credentials. This cannot be undone.',
+  'settings.deleteDesc': 'Permanently deletes your Spark account, plans, delivery history and saved Douyin credentials. This cannot be undone.',
   'settings.deleteCta': 'Delete account…',
   'settings.deleteConfirmTitle': 'Delete this account?',
   'settings.deleteConfirmDesc': 'Enter your current password to confirm. This cannot be undone.',
   'settings.deleteConfirm': 'Delete permanently',
   'douyin.title': 'Douyin account',
-  'douyin.subtitle': 'Each Huozhong account can connect one Douyin account at a time. Huozhong sends from this Douyin account using the times and messages you set.',
+  'douyin.subtitle': 'Each Spark account can connect one Douyin account at a time. Spark sends from this Douyin account using the times and messages you set.',
   'douyin.notConnectedBadge': 'Not connected',
   'douyin.emptyTitle': 'Connect a Douyin account to start guarding',
-  'douyin.emptyDesc': 'Huozhong only sends messages from this Douyin account using the times and texts you set. Disconnecting keeps your schedules and delivery history.',
+  'douyin.emptyDesc': 'Spark only sends messages from this Douyin account using the times and texts you set. Disconnecting keeps your schedules and delivery history.',
   'douyin.connectCta': 'Connect Douyin account',
   'douyin.toastConnected': 'Douyin account connected',
   'settings.douyinTitle': 'Douyin account',
   'settings.douyinBadge': 'Authorized to send',
   'settings.douyinDesc':
-    'Each Huozhong account can connect only one Douyin account at a time. Huozhong sends messages from that Douyin account using your times and texts.',
+    'Each Spark account can connect only one Douyin account at a time. Spark sends messages from that Douyin account using your times and texts.',
   'settings.douyinMeta': 'Douyin ID {id} · {method}',
   'settings.activeSchedules': '{count} active schedules',
   'settings.reconnect': 'Reconnect',
@@ -999,7 +1011,7 @@ const en: Record<TranslationKey, string> = {
   'settings.reconnectHint':
     'Reconnecting replaces the current authorization. Disconnecting stops all auto-sends but keeps schedules and delivery history. Connected on {date}.',
   'settings.prefsTitle': 'Notifications & appearance',
-  'settings.prefsDesc': 'Choose when Huozhong notifies you and how the interface looks.',
+  'settings.prefsDesc': 'Choose when Spark notifies you and how the interface looks.',
   'settings.prefFailure': 'Alert on the home page when a send fails',
   'settings.prefFailureDesc':
     "When a message isn't delivered, a notice appears under the Today heading so you can retry right away.",
@@ -1023,7 +1035,7 @@ const en: Record<TranslationKey, string> = {
   'settings.dataTitle': 'Data & session',
   'settings.dataDesc':
     'Your profile, schedules and delivery history are stored on the backend server (PostgreSQL); your session is kept in an HttpOnly cookie.',
-  'settings.currentLogin': 'Signed in to Huozhong as {name} ({email})',
+  'settings.currentLogin': 'Signed in to Spark as {name} ({email})',
   'settings.logout': 'Sign out',
   'settings.modalConnectTitle': 'Connect your Douyin account',
   'settings.modalConnectDesc': 'Choose a method to reauthorize. The new connection replaces the current one.',
@@ -1077,7 +1089,7 @@ const en: Record<TranslationKey, string> = {
   'cover.eyebrow': 'Automatic Douyin streak keeper',
   'cover.heroTitle': 'Delivered on time, every day. Keep your Douyin streaks alive.',
   'cover.heroLead':
-    'Connect your Douyin account, pick the friends you want to keep, and set a daily send time and rotating messages. Huozhong sends them on schedule so your streaks never break.',
+    'Connect your Douyin account, pick the friends you want to keep, and set a daily send time and rotating messages. Spark sends them on schedule so your streaks never break.',
   'cover.previewLabel': 'Next send',
   'cover.previewStatus': 'Scheduled',
   'cover.previewTime': 'Today 09:00',
@@ -1097,7 +1109,7 @@ const en: Record<TranslationKey, string> = {
   'cover.s2Title': 'Pick your friends',
   'cover.s2Body': 'Choose the friends whose streaks you want to keep. Pause or resume anytime.',
   'cover.s3Title': 'Set time and messages',
-  'cover.s3Body': 'Choose the send time and days, write the rotation, and let Huozhong do the rest.',
+  'cover.s3Body': 'Choose the send time and days, write the rotation, and let Spark do the rest.',
 }
 
 const dictionaries: Record<Locale, Record<TranslationKey, string>> = { zh, en }

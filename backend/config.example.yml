@@ -1,0 +1,86 @@
+# douyin-spark 统一配置文件（后端、签名服务、前端共用）。
+#
+# 使用方法：复制本文件为 backend/config.yml，按需修改。
+# 所有配置只从这个文件读取，不使用环境变量。每个键都可以省略，省略时使用括号里的默认值。
+# config.yml 含数据库密码、签名 token 等密钥，已被 .gitignore 忽略，不要提交到版本库。
+#
+# 读取位置：
+#   后端（Rust）：启动目录下的 config.yml（通常是 backend/config.yml）
+#   签名服务（Node）：../backend/config.yml
+#   前端（Vite）：../backend/config.yml，只读 frontend 段
+
+server:
+  # 后端监听地址（127.0.0.1:8787）
+  bind: "127.0.0.1:8787"
+  # 允许携带凭据的跨域来源。同源部署或使用 Vite 代理时无需改动
+  cors_origins:
+    - "http://localhost:5173"
+    - "http://127.0.0.1:5173"
+  # HTTPS 部署时设为 true，会话 Cookie 加 Secure 标记（false）
+  cookie_secure: false
+  # 演示模式总开关：是否允许演示登录与模拟抖音连接。生产环境设为 false（true）
+  demo_connect: true
+  # 登录会话有效天数（30）
+  session_ttl_days: 30
+
+database:
+  # PostgreSQL 连接串，必填。启动时会自动建表
+  url: "postgres://postgres:postgres@127.0.0.1:5432/spark"
+  # 集成测试使用的服务器，每个测试在其中创建独立 schema
+  test_url: "postgres://postgres:postgres@127.0.0.1:5432/postgres"
+
+douyin:
+  # 抖音 Web 源站（https://www.douyin.com）
+  web_base: "https://www.douyin.com"
+  # 抖音 IM 接口源站（https://imapi.douyin.com）。测试可指向本地 mock
+  imapi_base: "https://imapi.douyin.com"
+
+signer:
+  # 后端访问签名服务的地址（http://127.0.0.1:8790）
+  url: "http://127.0.0.1:8790"
+  # 签名服务监听地址（127.0.0.1）。只监听本机，不要暴露到公网
+  host: "127.0.0.1"
+  # 签名服务监听端口（8790）
+  port: 8790
+  # 鉴权 token，空字符串表示不鉴权。设置后后端与签名服务要填同一个值
+  token: ""
+  # 浏览器会话的 ticket-guard 材料 JSON 路径，空字符串表示不使用
+  guard_key_file: ""
+  # 签名使用的 User-Agent。空字符串时使用内置 Chrome/138 UA；guard 文件含 ua 时采用它
+  ua: ""
+
+scheduler:
+  # 是否运行后台定时发送任务（true）
+  enabled: true
+  # 调度器轮询间隔（秒，最小 1）（15）
+  interval_secs: 15
+
+storage:
+  # 抖音设备标识（s_v_web_id / ttwid）的保存路径，相对启动目录（data/device.json）
+  device_path: "data/device.json"
+
+log:
+  # 日志过滤规则，tracing 语法（info,sqlx::postgres::notice=off）
+  filter: "info,sqlx::postgres::notice=off"
+  # 颜色：auto（仅在终端输出时着色）、always、never（auto）
+  color: "auto"
+
+probe:
+  # probe 调试工具的开关。正常使用保持默认即可
+  # 读取已保存的身份令牌 JSON，而不是重新获取（空字符串表示不用）
+  identity_token_file: ""
+  # 只生成身份请求文件后退出
+  prepare_identity_only: false
+  # 只生成发送请求文件后退出
+  prepare_only: false
+  # 把发送请求的正文与 URL 写入 .probe/
+  dump: false
+  # 只打印将要发送的内容，不真正发送
+  dry_run: false
+
+frontend:
+  # 前端 axios 的接口地址。留空则走同源 /api（开发时由 Vite 代理到后端）。
+  # 前后端不同源时填绝对地址，例如 https://api.example.com/api，并保证 Cookie 可随请求发送
+  api_base_url: ""
+  # Vite 开发/预览服务器把 /api 代理到的后端地址（http://127.0.0.1:8787）
+  proxy_target: "http://127.0.0.1:8787"

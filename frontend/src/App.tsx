@@ -20,6 +20,7 @@ import { HistoryPage } from './pages/HistoryPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { DouyinAccountPage } from './pages/DouyinAccountPage'
 import { CoverPage } from './pages/CoverPage'
+import { AdminApp } from './admin/AdminApp'
 
 export default function App() {
   const { locale } = useI18n()
@@ -87,6 +88,15 @@ export default function App() {
   const handleDeleteAccount = async (password: string) => {
     await workspace.deleteAccount(password)
     if (pathname !== '/today') navigate('/today')
+  }
+
+  // The admin console has its own cookie and never reads the user workspace.
+  if (pathname === '/admin' || pathname.startsWith('/admin/')) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <AdminApp />
+      </MotionConfig>
+    )
   }
 
   if (workspace.loading) {

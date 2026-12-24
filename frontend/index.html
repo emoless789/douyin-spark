@@ -18,7 +18,7 @@
             theme === 'dark' ||
             (theme !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
           var root = document.documentElement
-          var locale = localStorage.getItem('huozhong.locale')
+          var locale = localStorage.getItem('spark.locale')
           var isEn =
             locale === 'en' ||
             (!locale && !(navigator.language || '').toLowerCase().startsWith('zh'))

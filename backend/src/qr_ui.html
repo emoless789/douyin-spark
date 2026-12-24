@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>抖音扫码登录</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+         gap: 16px; background: #0f1115; color: #e8eaed;
+         font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0; }
+  .card { background: #fff; padding: 14px; border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }
+  img { display: block; width: 280px; height: 280px; image-rendering: pixelated; }
+  #status { font-size: 17px; font-weight: 600; min-height: 24px; }
+  .ok { color: #4ade80; }
+  .warn { color: #fbbf24; }
+  .muted { color: #9aa0a6; font-size: 13px; text-align: center; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <h1>抖音扫码登录</h1>
+  <div class="card"><img id="qr" alt="登录二维码"></div>
+  <div id="status">加载中…</div>
+  <div class="muted">用抖音 App 扫码并在手机上确认<br>二维码约 60 秒自动更新，本页会跟着刷新</div>
+<script>
+  var lastKey = '';
+  var LABELS = {
+    new: ['请用抖音 App 扫码', ''],
+    scanned: ['已扫码，请在手机上确认登录', 'warn'],
+    confirmed: ['已确认，正在完成登录…', 'ok'],
+    expired: ['二维码已过期，正在刷新…', 'warn'],
+    done: ['登录成功，可以关闭本页', 'ok'],
+    error: ['登录失败', 'warn'],
+    timeout: ['等待超时，请重新启动 probe poll', 'warn']
+  };
+  function tick() {
+    fetch('status.json?ts=' + Date.now(), { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (s) {
+        var key = String(s.qr_serial || s.expires_at || '');
+        if (key && key !== lastKey) {
+          lastKey = key;
+          document.getElementById('qr').src = 'qr.png?t=' + Date.now();
+        }
+        var label = LABELS[s.status] || [s.status || '等待中', ''];
+        var text = label[0];
+        if (s.status === 'error' && s.description) text += '：' + s.description;
+        if (s.status === 'new' || s.status === 'scanned') {
+          var remain = Math.max(0, (s.expires_at || 0) - Math.floor(Date.now() / 1000));
+          text += ' · 剩余 ' + remain + ' 秒';
+        }
+        var el = document.getElementById('status');
+        el.textContent = text;
+        el.className = label[1];
+      })
+      .catch(function () { document.getElementById('status').textContent = '连接已断开'; });
+  }
+  tick();
+  setInterval(tick, 500);
+</script>
+</body>
+</html>

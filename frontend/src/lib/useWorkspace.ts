@@ -8,6 +8,7 @@ export interface AuthInput {
   name?: string
   email: string
   password: string
+  code?: string
 }
 
 const EMPTY_STATE: AppState = {
@@ -115,6 +116,7 @@ export function useWorkspace(
             name: (input.name ?? '').trim(),
             email: input.email.trim(),
             password: input.password,
+            code: input.code?.trim() || undefined,
           })
         : await api.login({ email: input.email.trim(), password: input.password })
     if (requestVersion !== version.current) return

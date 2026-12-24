@@ -102,7 +102,7 @@ export function SettingsPage({
       </motion.div>
 
       <motion.div variants={staggerContainer(0.06)} className="flex flex-col gap-5">
-        <motion.div id="huozhong-account" variants={fadeUpItem} className="scroll-mt-6">
+        <motion.div id="spark-account" variants={fadeUpItem} className="scroll-mt-6">
         <Card className="p-5">
           <div className="mb-4 flex items-start justify-between gap-3">
             <div className="min-w-0">

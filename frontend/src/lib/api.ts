@@ -1,7 +1,7 @@
 import axios, { AxiosError } from 'axios'
 import type { AppState, DouyinAccount, DouyinLoginMethod, User } from './types'
 
-const configuredBase = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').trim()
+const configuredBase = (__API_BASE_URL__ ?? '').trim()
 const BASE_URL = (configuredBase || '/api').replace(/\/+$/, '') || '/api'
 
 export class ApiError extends Error {
@@ -57,6 +57,7 @@ export interface Health {
   signer: boolean
   signer_bdms?: string | null
   demo_connect: boolean
+  emailCodeRequired?: boolean
 }
 
 export interface QrStatus {
@@ -146,8 +147,10 @@ export const api = {
   health: () => data<Health>(http.get('/health')),
 
   workspace: () => data<AppState>(http.get('/workspace')),
-  register: (payload: { name: string; email: string; password: string }) =>
+  register: (payload: { name: string; email: string; password: string; code?: string }) =>
     data<AppState>(http.post('/auth/register', payload)),
+  sendEmailCode: (email: string) =>
+    data<{ ok: boolean; expiresInSeconds: number }>(http.post('/auth/email-code', { email })),
   login: (payload: { email: string; password: string }) =>
     data<AppState>(http.post('/auth/login', payload)),
   logout: () => data<{ ok: boolean }>(http.post('/auth/logout')),

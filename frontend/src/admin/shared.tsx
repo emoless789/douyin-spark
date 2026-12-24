@@ -1,0 +1,78 @@
+import type { ReactNode } from 'react'
+import { Card } from '../components/ui'
+export function StatTile({
+  label,
+  value,
+  hint,
+}: {
+  label: string
+  value: ReactNode
+  hint?: ReactNode
+}) {
+  return (
+    <Card className="p-4">
+      <div className="text-[12.5px] text-muted-foreground">{label}</div>
+      <div className="mt-2 text-[26px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
+        {value}
+      </div>
+      {hint && <div className="mt-2 text-[12.5px] text-muted-foreground">{hint}</div>}
+    </Card>
+  )
+}
+
+export function SectionTitle({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
+  return (
+    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+      <h2 className="m-0 text-[15px] font-semibold tracking-tight text-foreground">{children}</h2>
+      {aside && <div className="text-[12.5px] text-muted-foreground">{aside}</div>}
+    </div>
+  )
+}
+
+export function ErrorLine({ message }: { message: string }) {
+  if (!message) return null
+  return (
+    <p role="alert" className="m-0 rounded-lg border border-destructive/20 bg-destructive/10 px-3 py-2 text-[13px] text-destructive">
+      {message}
+    </p>
+  )
+}
+
+export function Pager({
+  page,
+  pageSize,
+  total,
+  onPage,
+}: {
+  page: number
+  pageSize: number
+  total: number
+  onPage: (next: number) => void
+}) {
+  const pages = Math.max(1, Math.ceil(total / pageSize))
+  return (
+    <div className="flex items-center justify-between gap-3 px-4 py-3 text-[13px] text-muted-foreground">
+      <span>
+        共 {total} 条 · 第 {page} / {pages} 页
+      </span>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={page <= 1}
+          onClick={() => onPage(page - 1)}
+          className="h-7 cursor-pointer rounded-md border border-border bg-card px-2.5 text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          上一页
+        </button>
+        <button
+          type="button"
+          disabled={page >= pages}
+          onClick={() => onPage(page + 1)}
+          className="h-7 cursor-pointer rounded-md border border-border bg-card px-2.5 text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          下一页
+        </button>
+      </div>
+    </div>
+  )
+}
