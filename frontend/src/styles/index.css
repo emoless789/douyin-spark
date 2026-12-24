@@ -1,0 +1,280 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* 深色模式使用 class 策略：<html class="dark"> */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ----------------------------------------------------------------------------
+ * 令牌 → Tailwind 工具类映射（shadcn/ui 约定 + 火种品牌色）
+ * 品牌色取自 Tailwind 调色板：
+ *   emerald-400 = oklch(84.5% 0.143 164.978)
+ *   teal-500    = oklch(70.4% 0.14 182.503)
+ * -------------------------------------------------------------------------- */
+@theme inline {
+  /* 英文使用 Segoe UI，中文字符回退到微软雅黑 */
+  --font-sans:
+    "Segoe UI", "Microsoft YaHei", "微软雅黑", ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, sans-serif;
+  --font-serif:
+    "Segoe UI", "Microsoft YaHei", "微软雅黑", ui-sans-serif, system-ui, sans-serif;
+  --font-mono:
+    "Segoe UI", "Microsoft YaHei", "微软雅黑", ui-monospace, Consolas, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+
+  /* 状态色与火花色 */
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-info: var(--info);
+  --color-ember: var(--ember);
+  --color-brand-strong: var(--brand-strong);
+
+  /* 品牌双色：emerald-400 与 teal-500，搭配使用（渐变、焦点环、强调） */
+  --color-brand-emerald: oklch(76.5% 0.177 163.223);
+  --color-brand-teal: oklch(70.4% 0.14 182.503);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.32, 0, 0.67, 0);
+
+  --animate-backdrop-in: backdrop-in 150ms var(--ease-out) both;
+  --animate-modal-in: modal-in 220ms var(--ease-spring) both;
+  --animate-drawer-in: drawer-in 240ms var(--ease-spring) both;
+  --animate-toast-in: toast-in 240ms var(--ease-spring) both;
+  --animate-status-breathe: status-breathe 2.6s ease-in-out infinite;
+  --animate-spinner-arc: spinner-arc 3.3s ease-in-out infinite;
+  --animate-spinner-ease: spinner-ease 4.2s ease-in-out infinite;
+  --animate-spinner-linear: spinner-rotate 1.2s linear infinite;
+  --animate-toast-progress: toast-progress linear forwards;
+
+  @keyframes backdrop-in {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes modal-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.975);
+    }
+  }
+  @keyframes drawer-in {
+    from {
+      transform: translateX(-100%);
+    }
+  }
+  @keyframes toast-in {
+    from {
+      opacity: 0;
+      transform: translateY(10px) scale(0.98);
+    }
+  }
+  @keyframes status-breathe {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.45;
+    }
+  }
+  @keyframes spinner-rotate {
+    to {
+      transform: rotate(1turn);
+    }
+  }
+  @keyframes spinner-ease {
+    0% {
+      transform: rotate(0);
+    }
+    22% {
+      transform: rotate(1turn);
+    }
+    47% {
+      transform: rotate(2turn);
+    }
+    68% {
+      transform: rotate(3turn);
+    }
+    to {
+      transform: rotate(4turn);
+    }
+  }
+  @keyframes spinner-arc {
+    0% {
+      stroke-dasharray: 32 999;
+    }
+    16% {
+      stroke-dasharray: 11 999;
+    }
+    37% {
+      stroke-dasharray: 59 999;
+    }
+    55% {
+      stroke-dasharray: 20 999;
+    }
+    74% {
+      stroke-dasharray: 68 999;
+    }
+    90% {
+      stroke-dasharray: 27 999;
+    }
+    to {
+      stroke-dasharray: 32 999;
+    }
+  }
+  @keyframes toast-progress {
+    0% {
+      transform: scaleX(1);
+    }
+    to {
+      transform: scaleX(0);
+    }
+  }
+}
+
+/* ----------------------------------------------------------------------------
+ * 浅色主题
+ * -------------------------------------------------------------------------- */
+:root,
+.light {
+  --radius: 0.5rem;
+
+  --background: oklch(0.985 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+
+  /* 按钮与开关等交互控件使用黑白主色；品牌青绿仅用于标志、链接与状态强调 */
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.371 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.965 0.024 172);
+  --accent-foreground: oklch(0.3 0.045 172);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(76.5% 0.177 163.223);
+  --sidebar: oklch(0.97 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+
+  --brand-strong: oklch(51.1% 0.096 186.391);
+  --success: oklch(0.596 0.145 163.225);
+  --warning: oklch(0.646 0.222 41.116);
+  --info: oklch(0.546 0.245 262.881);
+  --ember: oklch(0.705 0.213 47.604);
+
+}
+
+/* ----------------------------------------------------------------------------
+ * 深色主题
+ * -------------------------------------------------------------------------- */
+.dark {
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+
+  /* 深色下主色反转为近白，文字取近黑，保持黑白对比 */
+  --primary: oklch(0.985 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.3 0.04 172);
+  --accent-foreground: oklch(0.95 0.04 168);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(76.5% 0.177 163.223);
+  --sidebar: oklch(0.205 0 0);
+  --sidebar-foreground: oklch(0.985 0 0);
+
+  --brand-strong: oklch(0.777 0.152 181.912);
+  --success: oklch(0.765 0.177 163.223);
+  --warning: oklch(0.75 0.183 55.934);
+  --info: oklch(0.707 0.165 254.624);
+  --ember: oklch(0.75 0.183 55.934);
+
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    @apply min-h-full;
+  }
+
+  body {
+    @apply min-h-dvh bg-background font-sans text-sm text-foreground antialiased;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  #root {
+    @apply min-h-dvh;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  ::selection {
+    background-color: var(--foreground);
+    color: var(--background);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+}

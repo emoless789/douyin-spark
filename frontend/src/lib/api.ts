@@ -1,0 +1,195 @@
+import axios, { AxiosError } from 'axios'
+import type { AppState, DouyinAccount, DouyinLoginMethod, User } from './types'
+
+const configuredBase = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').trim()
+const BASE_URL = (configuredBase || '/api').replace(/\/+$/, '') || '/api'
+
+export class ApiError extends Error {
+  status?: number
+
+  constructor(message: string, status?: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+export const http = axios.create({
+  baseURL: BASE_URL,
+  withCredentials: true,
+  timeout: 30_000,
+  headers: { Accept: 'application/json' },
+})
+
+http.interceptors.response.use(
+  (response) => response,
+  (error: AxiosError<{ error?: string }>) => {
+    const status = error.response?.status
+    const payload = error.response?.data
+    const serverMessage =
+      payload && typeof payload === 'object' && typeof payload.error === 'string'
+        ? payload.error
+        : undefined
+    let message = serverMessage
+    if (!message) {
+      if (error.code === 'ECONNABORTED') message = '请求超时，请稍后再试。'
+      else if (!error.response) message = '无法连接到后端服务，请确认后端已启动。'
+      else message = `请求失败（HTTP ${status ?? '?'}）`
+    }
+    return Promise.reject(new ApiError(message, status))
+  },
+)
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof ApiError) return error.message
+  if (error instanceof Error) return error.message
+  return '请求失败，请稍后再试。'
+}
+
+export function isUnauthorized(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401
+}
+
+export interface Health {
+  ok: boolean
+  service: string
+  version: string
+  signer: boolean
+  signer_bdms?: string | null
+  demo_connect: boolean
+}
+
+export interface QrStatus {
+  status: 'new' | 'scanned' | 'confirmed' | 'done' | 'expired' | 'error' | 'timeout' | string
+  description: string
+  /** Unix seconds. */
+  expires_at: number
+  qr_serial: number
+  account?: DouyinAccount
+}
+
+export interface AddSparkPayload {
+  name: string
+  douyinId: string
+  tone: string
+  time: string
+  days: number[]
+  messages: string[]
+  enabled?: boolean
+  conversationId?: string
+  conversationShortId?: string
+  conversationType?: number
+  streak?: number
+  avatar?: string
+}
+
+export interface SaveSchedulePayload {
+  time: string
+  days: number[]
+  messages: string[]
+  enabled: boolean
+}
+
+export interface DouyinChat {
+  conversationId: string
+  /** 1 = direct chat, 2 = group chat. */
+  conversationType: number
+  conversationShortId: string
+  name: string
+  avatar?: string
+  isGroup: boolean
+  peerUid?: string
+  peerSecUid?: string
+  lastMessage?: string
+  lastMessageTime: number
+  lastMessageIndex?: string
+  unreadCount: number
+  inboxType?: number
+  /** 火花 streak in days from Douyin; 0 when there is none or it lapsed. */
+  streakDays: number
+  /** Unix ms when the streak lapses unless both sides chat again. */
+  streakExpiresAt?: number
+}
+
+export interface DouyinChatsResponse {
+  chats: DouyinChat[]
+}
+
+export interface DouyinMessage {
+  serverMessageId: string
+  index: string
+  senderUid: string
+  senderSecUid?: string
+  messageType: number
+  text: string
+  time: number
+  isMine: boolean
+}
+
+export interface DouyinMessagePage {
+  messages: DouyinMessage[]
+  nextCursor: string
+  hasMore: boolean
+}
+
+export interface DouyinMessagesParams {
+  conversationId: string
+  conversationType: number
+  conversationShortId: string
+  cursor?: string
+  limit?: number
+}
+
+const data = <T>(request: Promise<{ data: T }>): Promise<T> => request.then((response) => response.data)
+
+export const api = {
+  health: () => data<Health>(http.get('/health')),
+
+  workspace: () => data<AppState>(http.get('/workspace')),
+  register: (payload: { name: string; email: string; password: string }) =>
+    data<AppState>(http.post('/auth/register', payload)),
+  login: (payload: { email: string; password: string }) =>
+    data<AppState>(http.post('/auth/login', payload)),
+  logout: () => data<{ ok: boolean }>(http.post('/auth/logout')),
+  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
+    data<{ ok: boolean }>(http.post('/auth/password', payload)),
+  deleteAccount: (password: string) =>
+    data<{ ok: boolean }>(http.delete('/auth/account', { data: { password } })),
+
+  updateProfile: (payload: User) => data<AppState>(http.patch('/workspace/profile', payload)),
+  updatePrefs: (payload: Partial<{ notifyFailure: boolean; notifySummary: boolean }>) =>
+    data<AppState>(http.patch('/workspace/prefs', payload)),
+
+  addSpark: (payload: AddSparkPayload) => data<AppState>(http.post('/sparks', payload)),
+  saveSchedule: (id: string, payload: SaveSchedulePayload) =>
+    data<AppState>(http.put(`/schedules/${encodeURIComponent(id)}`, payload)),
+  toggleSchedule: (id: string, enabled?: boolean) =>
+    data<AppState>(
+      http.post(`/schedules/${encodeURIComponent(id)}/toggle`, { enabled }),
+    ),
+  sendNow: (id: string) =>
+    data<AppState>(http.post(`/schedules/${encodeURIComponent(id)}/send`)),
+  retryDelivery: (id: string) =>
+    data<AppState>(http.post(`/deliveries/${encodeURIComponent(id)}/retry`)),
+
+  demoConnect: (method: DouyinLoginMethod, nickname?: string) =>
+    data<AppState>(http.post('/douyin/demo-connect', { method, nickname })),
+  disconnectDouyin: () => data<AppState>(http.delete('/douyin')),
+  passwordLogin: (payload: { account: string; password: string }) =>
+    data<AppState>(http.post('/douyin/password', payload)),
+  qrStart: () => data<QrStatus>(http.post('/douyin/qr')),
+  qrStatus: () => data<QrStatus>(http.get('/douyin/qr/status')),
+  qrCancel: () => data<{ ok: boolean }>(http.delete('/douyin/qr')),
+  qrImageUrl: (serial: number) => `${BASE_URL}/douyin/qr/image?serial=${serial}`,
+
+  douyinChats: (limit = 100) =>
+    data<DouyinChatsResponse>(http.get('/douyin/chats', { params: { limit } })),
+  douyinMessages: (params: DouyinMessagesParams) =>
+    data<DouyinMessagePage>(http.get('/douyin/chats/messages', { params })),
+  markDouyinChatRead: (payload: {
+    conversationId: string
+    conversationType: number
+    conversationShortId: string
+    readIndex: string
+  }) => data<{ ok: boolean }>(http.post('/douyin/chats/read', payload)),
+}
