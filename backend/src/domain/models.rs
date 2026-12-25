@@ -1,4 +1,121 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// A Douyin built-in sticker/emoji sent as a rich IM message (msgType 5,
+/// aweType 507). `sticker_id` identifies the sticker in Douyin's panel list;
+/// `url` is the signed im-resource image link captured when it was picked and
+/// acts as the fallback if the live list no longer resolves the id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerMessage {
+    pub sticker_id: String,
+    pub name: String,
+    pub url: String,
+    /// Display dimensions reported by Douyin's sticker panel (default 100x100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+/// One item in a schedule's rotation: either a plain text message or a Douyin
+/// sticker. Text messages serialize as a bare string so existing stored data
+/// and API payloads stay unchanged; stickers serialize as a tagged object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SparkMessage {
+    Text(String),
+    Sticker(StickerMessage),
+}
+
+impl SparkMessage {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text(text.into())
+    }
+
+    /// Short human-readable form used in delivery logs and admin tables.
+    pub fn preview(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Sticker(sticker) => {
+                if sticker.name.is_empty() {
+                    "[表情]".to_string()
+                } else {
+                    format!("[表情] {}", sticker.name)
+                }
+            }
+        }
+    }
+}
+
+impl Serialize for SparkMessage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => serializer.serialize_str(text),
+            Self::Sticker(sticker) => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Tagged<'a> {
+                    kind: &'static str,
+                    sticker_id: &'a str,
+                    name: &'a str,
+                    url: &'a str,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    width: Option<u32>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    height: Option<u32>,
+                }
+                Tagged {
+                    kind: "sticker",
+                    sticker_id: &sticker.sticker_id,
+                    name: &sticker.name,
+                    url: &sticker.url,
+                    width: sticker.width,
+                    height: sticker.height,
+                }
+                .serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SparkMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Text(String),
+            Tagged(TaggedSticker),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TaggedSticker {
+            kind: String,
+            #[serde(default)]
+            sticker_id: String,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            url: String,
+            #[serde(default)]
+            width: Option<u32>,
+            #[serde(default)]
+            height: Option<u32>,
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Text(text) => Ok(Self::Text(text)),
+            Wire::Tagged(tagged) if tagged.kind == "sticker" => Ok(Self::Sticker(StickerMessage {
+                sticker_id: tagged.sticker_id,
+                name: tagged.name,
+                url: tagged.url,
+                width: tagged.width,
+                height: tagged.height,
+            })),
+            Wire::Tagged(tagged) => Err(serde::de::Error::custom(format!(
+                "unknown message kind: {}",
+                tagged.kind
+            ))),
+        }
+    }
+}
 
 /// Account profile returned to the client (`AppState.user`).
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -35,6 +152,29 @@ pub struct DouyinAccount {
     pub avatar: Option<String>,
 }
 
+/// Lifecycle of a Douyin 火花 (mutual daily-chat streak), as reported by the
+/// chat list's `a:consecutive_chat_data` at the moment of the last sync.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparkStatus {
+    /// No spark (or it has completely expired).
+    #[serde(rename = "none")]
+    NoSpark,
+    /// `state: 1` — both sides have chatted today; the flame is lit.
+    #[serde(rename = "lit")]
+    Lit,
+    /// `state: 2` — the streak is still alive, but today's mutual chat has not
+    /// happened yet (Douyin shows a gray flame).
+    #[serde(rename = "unlit")]
+    Unlit,
+    /// `state: 3` with “重燃中” — broken spark being recovered.
+    #[serde(rename = "rekindling")]
+    Rekindling,
+    /// `state: 3` with “待重燃” — broken spark waiting for both sides to start
+    /// rekindling before it disappears.
+    #[serde(rename = "pending")]
+    Pending,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Spark {
@@ -44,6 +184,15 @@ pub struct Spark {
     pub tone: String,
     /// 火花 streak in days, refreshed from the Douyin chat list for real contacts.
     pub streak: i64,
+    /// Latest 火花 status synced from Douyin. Missing until the first sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spark_status: Option<SparkStatus>,
+    /// Douyin's own status copy, e.g. `重燃中 1/3` or `2 天后消失`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spark_status_text: Option<String>,
+    /// Unix ms when the current status window ends (typically the next local midnight).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spark_status_until: Option<i64>,
     /// Douyin profile picture of the contact, refreshed with the streak.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
@@ -68,7 +217,7 @@ pub struct Schedule {
     pub time: String,
     /// Day indexes, 0 = Sunday (matches JavaScript `Date#getDay`).
     pub days: Vec<u8>,
-    pub messages: Vec<String>,
+    pub messages: Vec<SparkMessage>,
     pub enabled: bool,
     pub next_index: usize,
     pub created_at: i64,
@@ -83,7 +232,7 @@ pub struct Delivery {
     pub id: String,
     pub schedule_id: String,
     pub spark_id: String,
-    pub message: String,
+    pub message: SparkMessage,
     /// `sent` or `failed`.
     pub status: String,
     pub scheduled_for: i64,
@@ -137,7 +286,7 @@ impl WorkspaceData {
         before - self.sparks.len()
     }
 
-    pub fn message_for(&self, schedule: &Schedule, index: Option<usize>) -> Option<String> {
+    pub fn message_for(&self, schedule: &Schedule, index: Option<usize>) -> Option<SparkMessage> {
         if schedule.messages.is_empty() {
             return None;
         }
@@ -147,7 +296,7 @@ impl WorkspaceData {
     }
 }
 
-pub fn message_at(schedule: &Schedule) -> Option<String> {
+pub fn message_at(schedule: &Schedule) -> Option<SparkMessage> {
     if schedule.messages.is_empty() {
         return None;
     }
@@ -169,6 +318,9 @@ mod tests {
             douyin_id: String::new(),
             tone: "moss".to_string(),
             streak: 5,
+            spark_status: None,
+            spark_status_text: None,
+            spark_status_until: None,
             avatar: None,
             conversation_id: conversation.map(str::to_string),
             conversation_short_id: None,
@@ -182,7 +334,7 @@ mod tests {
             spark_id: spark_id.to_string(),
             time: "08:00".to_string(),
             days: vec![0],
-            messages: vec!["hi".to_string()],
+            messages: vec![SparkMessage::text("hi")],
             enabled: true,
             next_index: 0,
             created_at: 0,
@@ -200,7 +352,7 @@ mod tests {
                     id: "h-unbound".into(),
                     schedule_id: "p-unbound".into(),
                     spark_id: "unbound".into(),
-                    message: "x".into(),
+                    message: SparkMessage::text("x"),
                     status: "sent".into(),
                     scheduled_for: 0,
                     sent_at: 0,
@@ -210,7 +362,7 @@ mod tests {
                     id: "h-real".into(),
                     schedule_id: "p-real".into(),
                     spark_id: "real".into(),
-                    message: "y".into(),
+                    message: SparkMessage::text("y"),
                     status: "sent".into(),
                     scheduled_for: 0,
                     sent_at: 0,
@@ -223,5 +375,68 @@ mod tests {
         assert_eq!(ws.sparks.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["real"]);
         assert_eq!(ws.schedules.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p-real"]);
         assert_eq!(ws.history.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["h-real"]);
+    }
+
+    #[test]
+    fn spark_message_serializes_text_as_string_and_sticker_as_tagged_object() {
+        let text = SparkMessage::text("晚安");
+        assert_eq!(serde_json::to_value(&text).unwrap(), serde_json::json!("晚安"));
+
+        let sticker = SparkMessage::Sticker(StickerMessage {
+            sticker_id: "9001".into(),
+            name: "续火花".into(),
+            url: "https://p11-sign.douyinpic.com/obj/im-resource/x".into(),
+            width: None,
+            height: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&sticker).unwrap(),
+            serde_json::json!({
+                "kind": "sticker",
+                "stickerId": "9001",
+                "name": "续火花",
+                "url": "https://p11-sign.douyinpic.com/obj/im-resource/x"
+            })
+        );
+        assert_eq!(sticker.preview(), "[表情] 续火花");
+        assert_eq!(text.preview(), "晚安");
+    }
+
+    #[test]
+    fn spark_message_deserializes_legacy_strings_and_sticker_objects() {
+        let legacy: SparkMessage = serde_json::from_value(serde_json::json!("旧文案")).unwrap();
+        assert_eq!(legacy, SparkMessage::Text("旧文案".into()));
+
+        let sticker: SparkMessage = serde_json::from_value(serde_json::json!({
+            "kind": "sticker",
+            "stickerId": "9001",
+            "name": "比心",
+            "url": "https://p3-sign.douyinpic.com/obj/im-resource/y"
+        }))
+        .unwrap();
+        assert!(matches!(sticker, SparkMessage::Sticker(ref s) if s.sticker_id == "9001"));
+
+        let unknown = serde_json::from_value::<SparkMessage>(serde_json::json!({"kind": "video"}));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn stored_text_messages_still_load_as_plain_strings() {
+        let raw = r#"{
+            "schedules": [{
+                "id": "s1", "sparkId": "p1", "time": "08:00", "days": [1],
+                "messages": ["旧文案", {"kind":"sticker","stickerId":"1","name":"续火花","url":"https://p11-sign.douyinpic.com/obj/im-resource/x"}],
+                "enabled": true, "nextIndex": 0, "createdAt": 0, "enabledAt": 0
+            }],
+            "history": [{
+                "id": "h1", "scheduleId": "s1", "sparkId": "p1", "message": "旧文案",
+                "status": "sent", "scheduledFor": 0, "sentAt": 0
+            }]
+        }"#;
+        let ws: WorkspaceData = serde_json::from_str(raw).unwrap();
+        assert_eq!(ws.schedules[0].messages.len(), 2);
+        assert_eq!(ws.schedules[0].messages[0], SparkMessage::Text("旧文案".into()));
+        assert!(matches!(ws.schedules[0].messages[1], SparkMessage::Sticker(_)));
+        assert_eq!(ws.history[0].message, SparkMessage::Text("旧文案".into()));
     }
 }

@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react'
+import { motion } from 'motion/react'
 import { Card } from '../components/ui'
+import { AnimatedNumber } from '../components/AnimatedNumber'
 import { useI18n } from '../lib/i18n'
 export function StatTile({
   label,
@@ -11,13 +13,19 @@ export function StatTile({
   hint?: ReactNode
 }) {
   return (
-    <Card className="p-4">
-      <div className="text-[12.5px] text-muted-foreground">{label}</div>
-      <div className="mt-2 text-[26px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
-        {value}
-      </div>
-      {hint && <div className="mt-2 text-[12.5px] text-muted-foreground">{hint}</div>}
-    </Card>
+    <motion.div
+      whileHover={{ y: -3 }}
+      transition={{ type: 'spring', duration: 0.32, bounce: 0.22 }}
+      className="h-full"
+    >
+      <Card className="h-full p-4">
+        <div className="text-[12.5px] text-muted-foreground">{label}</div>
+        <div className="mt-2 text-[26px] leading-none font-semibold tracking-tight text-foreground tabular-nums">
+          {typeof value === 'number' ? <AnimatedNumber value={value} /> : value}
+        </div>
+        {hint && <div className="mt-2 text-[12.5px] text-muted-foreground">{hint}</div>}
+      </Card>
+    </motion.div>
   )
 }
 

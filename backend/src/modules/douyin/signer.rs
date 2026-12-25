@@ -65,6 +65,28 @@ pub struct ImSendReply {
 }
 
 #[derive(Deserialize)]
+pub struct ImReportReply {
+    pub url: String,
+    pub body: String,
+}
+
+/// Inputs of the pre-send consistency action report; the sidecar encrypts
+/// the action payload and signs the www.douyin.com report URL.
+pub struct ImReportRequest<'a> {
+    pub base: &'a str,
+    pub fp: &'a str,
+    pub uid: u64,
+    pub conversation_id: &'a str,
+    pub conversation_short_id: u64,
+    pub client_message_id: &'a str,
+    pub content: &'a str,
+    pub message_type: u64,
+    pub action_time_ms: u64,
+    pub access_key: Option<&'a str>,
+    pub cookie: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
 pub struct SignedRequest {
     pub url: String,
     #[serde(default)]
@@ -272,5 +294,28 @@ impl Signer {
             payload["timestamp"] = json!(ts);
         }
         self.post_json("/im/send", &payload).await
+    }
+
+    /// Builds and signs the pre-send consistency action report. The returned
+    /// body must be posted verbatim to the returned URL before `message/send`.
+    pub async fn im_report(&self, req: &ImReportRequest<'_>) -> Result<ImReportReply> {
+        let mut payload = json!({
+            "base": req.base,
+            "fp": req.fp,
+            "uid": req.uid.to_string(),
+            "conversation_id": req.conversation_id,
+            "conversation_short_id": req.conversation_short_id.to_string(),
+            "client_message_id": req.client_message_id,
+            "content": req.content,
+            "message_type": req.message_type,
+            "action_time_ms": req.action_time_ms,
+        });
+        if let Some(key) = req.access_key.filter(|k| !k.trim().is_empty()) {
+            payload["access_key"] = Value::String(key.trim().to_string());
+        }
+        if let Some(c) = req.cookie {
+            payload["cookie"] = Value::String(c.to_string());
+        }
+        self.post_json("/im/report", &payload).await
     }
 }

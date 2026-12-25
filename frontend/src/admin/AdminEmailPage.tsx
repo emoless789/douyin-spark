@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { motion } from 'motion/react'
 import { Button, Card, Switch, TextField } from '../components/ui'
+import { SPRING_SOFT } from '../lib/motion'
 import type { ToastFn } from '../lib/types'
 import { useI18n } from '../lib/i18n'
 import type { TranslationKey } from '../lib/i18n'
@@ -61,13 +63,19 @@ export function AdminEmailPage({
             type="button"
             onClick={() => navigate(item.path)}
             aria-pressed={view === item.id}
-            className={`-mb-px cursor-pointer border-b-2 pb-2 text-[13px] font-medium transition-colors ${
-              view === item.id
-                ? 'border-foreground text-foreground'
-                : 'border-transparent text-muted-foreground hover:text-foreground'
+            className={`relative -mb-px cursor-pointer pb-2 text-[13px] font-medium transition-colors duration-200 ${
+              view === item.id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground'
             }`}
           >
             {item.label}
+            {view === item.id && (
+              <motion.span
+                layoutId="admin-email-tab"
+                className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-foreground"
+                transition={SPRING_SOFT}
+                aria-hidden="true"
+              />
+            )}
           </button>
         ))}
       </div>

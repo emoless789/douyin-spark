@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
 import { X } from 'lucide-react'
 import { Badge, Button, Card } from '../components/ui'
 import { useI18n } from '../lib/i18n'
 import type { Translate } from '../lib/i18n'
+import { EASE_IN, EASE_OUT, SPRING_SOFT } from '../lib/motion'
 import { adminApi, fmtRate, fmtTime } from '../lib/adminApi'
 import type { AdminDelivery, UserDetail, UserPage, UserRow } from '../lib/adminApi'
 import { errorMessage, isUnauthorized } from '../lib/api'
-import { describeDays } from '../lib/format'
+import { describeDays, messagePreview } from '../lib/format'
 import { ErrorLine, Pager, SectionTitle, StatTile } from './shared'
 
 const PAGE_SIZE = 20
@@ -138,14 +140,17 @@ export function AdminUsersPage({
         )}
       </Card>
 
-      {selected && (
-        <UserDrawer
-          userId={selected}
-          onClose={() => setSelected(null)}
-          onChanged={() => setVersion((v) => v + 1)}
-          onAuthLost={onAuthLost}
-        />
-      )}
+      <AnimatePresence>
+        {selected && (
+          <UserDrawer
+            key="user-drawer"
+            userId={selected}
+            onClose={() => setSelected(null)}
+            onChanged={() => setVersion((v) => v + 1)}
+            onAuthLost={onAuthLost}
+          />
+        )}
+      </AnimatePresence>
     </div>
   )
 }
@@ -525,7 +530,7 @@ function DeliveryLine({ delivery, spark }: { delivery: AdminDelivery; spark: str
         )}
       </div>
       <div className="text-[12px] text-muted-foreground tabular-nums">{fmtTime(delivery.sentAt, locale)}</div>
-      <div className="truncate text-[12.5px] text-muted-foreground">{delivery.message}</div>
+      <div className="truncate text-[12.5px] text-muted-foreground">{messagePreview(delivery.message)}</div>
       {delivery.error && <div className="text-[12px] text-destructive">{delivery.error}</div>}
     </div>
   )
@@ -543,21 +548,29 @@ function Shell({
   closeLabel: string
 }) {
   return (
-    <div className="fixed inset-0 z-40 flex justify-end">
-      <button
+    <motion.div
+      className="fixed inset-0 z-40 flex justify-end"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1, transition: { duration: 0.2, ease: EASE_OUT } }}
+      exit={{ opacity: 0, transition: { duration: 0.16, ease: EASE_IN } }}
+    >
+      <motion.button
         type="button"
         aria-label={closeLabel}
         onClick={onClose}
         className="absolute inset-0 cursor-default bg-foreground/20"
       />
-      <aside
+      <motion.aside
         role="dialog"
         aria-modal="true"
         aria-label={label}
         className="relative flex h-full w-full max-w-[600px] flex-col gap-5 overflow-y-auto border-l border-border bg-card p-6 shadow-lg"
+        initial={{ x: '100%' }}
+        animate={{ x: 0, transition: SPRING_SOFT }}
+        exit={{ x: '100%', transition: { duration: 0.2, ease: EASE_IN } }}
       >
         {children}
-      </aside>
-    </div>
+      </motion.aside>
+    </motion.div>
   )
 }

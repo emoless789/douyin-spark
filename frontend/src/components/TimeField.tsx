@@ -1,15 +1,31 @@
 import { useId } from 'react'
-import { ChevronDown, Clock3 } from 'lucide-react'
-import { pad2 } from '../lib/format'
+import { Clock3 } from 'lucide-react'
 import { useI18n } from '../lib/i18n'
 
-const HOURS = Array.from({ length: 24 }, (_, hour) => pad2(hour))
-const MINUTES = Array.from({ length: 60 }, (_, minute) => pad2(minute))
+function formatDigits(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 4)
+  if (digits.length <= 2) return digits
+  // "930" is more likely 9:30 than 93:0.
+  if (digits.length === 3 && Number(digits.slice(0, 2)) > 23) {
+    return `${digits[0]}:${digits.slice(1)}`
+  }
+  return `${digits.slice(0, 2)}:${digits.slice(2)}`
+}
 
-const SEGMENT_CLASS =
-  'h-7 cursor-pointer appearance-none rounded-md bg-muted/60 ps-2.5 pe-6 text-center text-sm font-medium tabular-nums text-foreground outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/35'
+function formatWithColon(raw: string): string {
+  const [hourPart = '', minutePart = ''] = raw.split(':')
+  const hour = hourPart.replace(/\D/g, '').slice(0, 2)
+  const minute = minutePart.replace(/\D/g, '').slice(0, 2)
+  return `${hour}:${minute}`
+}
 
-/** 24-hour time picker with the same input surface as TextField. */
+function padTime(time: string): string {
+  const [hour = '', minute = ''] = time.split(':')
+  if (!hour && !minute) return ''
+  return `${hour.padStart(2, '0')}:${minute.padEnd(2, '0')}`
+}
+
+/** 24-hour time field entered from the keyboard ("HH:MM"). */
 export function TimeField({
   label,
   value,
@@ -25,9 +41,6 @@ export function TimeField({
 }) {
   const { t } = useI18n()
   const labelId = useId()
-  const [hour = '00', minute = '00'] = value.split(':')
-  const safeHour = HOURS.includes(hour) ? hour : '00'
-  const safeMinute = MINUTES.includes(minute) ? minute : '00'
 
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
@@ -35,52 +48,29 @@ export function TimeField({
         {label}
       </span>
       <div
-        role="group"
-        aria-labelledby={labelId}
-        className={`flex h-9 w-full items-center gap-2 rounded-lg border bg-card px-2.5 shadow-xs transition-[border-color,box-shadow] duration-150 focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/35 dark:bg-input/30 ${
+        className={`inline-flex w-fit items-center gap-1.5 rounded-lg border bg-card px-2 py-1 shadow-xs transition-[border-color,box-shadow] duration-150 focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/35 dark:bg-input/30 ${
           error ? 'border-destructive ring-[3px] ring-destructive/20' : 'border-input'
         }`}
       >
-        <Clock3 className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <div className="relative">
-          <select
-            aria-label={t('time.hourAria')}
-            value={safeHour}
-            onChange={(event) => onChange(`${event.target.value}:${safeMinute}`)}
-            className={`${SEGMENT_CLASS} w-14`}
-          >
-            {HOURS.map((hourOption) => (
-              <option key={hourOption} value={hourOption}>
-                {hourOption}
-              </option>
-            ))}
-          </select>
-          <ChevronDown
-            className="pointer-events-none absolute end-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground"
-            aria-hidden="true"
-          />
-        </div>
-        <span className="text-sm font-medium text-muted-foreground" aria-hidden="true">
-          :
-        </span>
-        <div className="relative">
-          <select
-            aria-label={t('time.minuteAria')}
-            value={safeMinute}
-            onChange={(event) => onChange(`${safeHour}:${event.target.value}`)}
-            className={`${SEGMENT_CLASS} w-14`}
-          >
-            {MINUTES.map((minuteOption) => (
-              <option key={minuteOption} value={minuteOption}>
-                {minuteOption}
-              </option>
-            ))}
-          </select>
-          <ChevronDown
-            className="pointer-events-none absolute end-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground"
-            aria-hidden="true"
-          />
-        </div>
+        <Clock3 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <input
+          type="text"
+          inputMode="numeric"
+          autoComplete="off"
+          aria-label={t('time.inputAria')}
+          placeholder="21:30"
+          maxLength={5}
+          value={value}
+          onChange={(event) => {
+            const raw = event.target.value
+            onChange(raw.includes(':') ? formatWithColon(raw) : formatDigits(raw))
+          }}
+          onBlur={(event) => {
+            const next = padTime(event.target.value)
+            if (next !== value) onChange(next)
+          }}
+          className="h-6 w-12 appearance-none border-0 bg-transparent p-0 text-center text-sm font-medium tabular-nums tracking-wide text-foreground outline-none placeholder:font-normal placeholder:text-muted-foreground"
+        />
       </div>
       {error ? (
         <p role="alert" className="m-0 text-[13px] text-destructive">

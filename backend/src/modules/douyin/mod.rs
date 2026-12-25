@@ -9,7 +9,7 @@ pub mod signer;
 use crate::config::Config;
 use crate::infrastructure::db::{Db, DouyinSessionRow, StoredDouyinSession};
 use crate::common::error::ApiError;
-use crate::domain::models::{DouyinAccount, Spark};
+use crate::domain::models::{DouyinAccount, Spark, SparkMessage};
 use crate::common::util::{now_ms, now_secs};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -30,6 +30,203 @@ const QR_POLL_INTERVAL_MS: i64 = 2200;
 const QR_FLOW_TIMEOUT_MS: i64 = 600_000;
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
+
+/// One sticker from Douyin's official interactive sticker panel (the "贴纸"
+/// tab in the chat emoji picker, from `im/strategy/config`).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerItem {
+    /// Stable identifier derived from the sticker's CDN resource path.
+    pub id: String,
+    pub name: String,
+    /// CDN URL of the sticker (the animated asset when available) for display.
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    pub animated: bool,
+    /// Variants to pick from at send time (dice / rock-paper-scissors outcomes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+}
+
+/// One small emoji from Douyin's emoji panel. Small emojis are not rich
+/// sticker messages: clients send and render them as text tokens like `[微笑]`.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SmallEmoji {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+}
+
+const STRATEGY_CONFIG_PATH: &str = "/aweme/v1/web/im/strategy/config";
+const EMOJI_LIST_PATH: &str = "/aweme/v1/web/emoji/list/";
+const STICKER_CACHE_TTL_MS: i64 = 5 * 60_000;
+const EMOJI_CACHE_TTL_MS: i64 = 60 * 60_000;
+
+/// Whether `raw` is a Douyin CDN resource link (image/sticker hosts only).
+pub fn is_allowed_sticker_url(raw: &str) -> bool {
+    if raw.chars().count() > 2048 {
+        return false;
+    }
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let allowed_host = host == "douyinpic.com"
+        || host.ends_with(".douyinpic.com")
+        || host == "byteimg.com"
+        || host.ends_with(".byteimg.com")
+        || host == "douyin.com"
+        || host.ends_with(".douyin.com");
+    allowed_host && url.path().len() > 1
+}
+
+fn sticker_id_from_url(url: &str) -> String {
+    Url::parse(url)
+        .map(|u| u.path().trim_start_matches('/').to_string())
+        .unwrap_or_default()
+}
+
+/// Parses one entry of `interactive_resource_config.<name>.interactive_resources`.
+fn parse_interactive_sticker(raw: &Value) -> Option<StickerItem> {
+    let name = raw["display_name"].as_str().unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let resource_type = raw["resource_type"].as_u64().unwrap_or(0);
+    let animate = raw["animate_url"].as_str().filter(|s| !s.is_empty());
+    let still = raw["static_url"].as_str().filter(|s| !s.is_empty());
+    let url = animate.or(still)?.to_string();
+    if !is_allowed_sticker_url(&url) {
+        return None;
+    }
+    let mut variants = Vec::new();
+    if resource_type == 5 {
+        if let Some(list) = raw["static_url_list"].as_array() {
+            for entry in list {
+                let candidate = entry["static_url"]
+                    .as_str()
+                    .or_else(|| entry.as_str())
+                    .unwrap_or("");
+                if is_allowed_sticker_url(candidate) {
+                    variants.push(candidate.to_string());
+                }
+            }
+        }
+    }
+    let id = sticker_id_from_url(&url);
+    if id.is_empty() || id.chars().count() > 200 {
+        return None;
+    }
+    let width = raw["width"].as_u64().unwrap_or(0) as u32;
+    let height = raw["height"].as_u64().unwrap_or(0) as u32;
+    let (width, height) = if width == 0 || height == 0 {
+        (100, 100)
+    } else {
+        (width, height)
+    };
+    Some(StickerItem {
+        id,
+        name,
+        url,
+        width,
+        height,
+        animated: animate.is_some(),
+        variants,
+    })
+}
+
+/// Mirrors the web client's decision-tree walk for `interactive_resources`:
+/// follow matching nodes (`default`, or `hit_node` with value `"true"`) down to
+/// a leaf `config_name`.
+fn walk_interactive_tree(node: &Value, out: &mut Option<String>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    let attr = node["node_attribute"].as_str().unwrap_or("");
+    let node_type = node["node_type"].as_str().unwrap_or("");
+    let value_true = match &node["node_value"] {
+        Value::Bool(b) => *b,
+        Value::String(s) => s == "true",
+        _ => false,
+    };
+    let matched = attr == "default" || (node_type == "hit_node" && value_true);
+    if !matched {
+        return;
+    }
+    match node["sub_node"].as_array() {
+        Some(subs) if !subs.is_empty() => {
+            for sub in subs {
+                walk_interactive_tree(sub, out, depth + 1);
+            }
+        }
+        _ => {
+            if let Some(name) = node["config_name"].as_str().filter(|s| !s.is_empty()) {
+                *out = Some(name.to_string());
+            }
+        }
+    }
+}
+
+/// Parses the interactive sticker list from a `im/strategy/config` response.
+fn parse_interactive_stickers(v: &Value) -> Vec<StickerItem> {
+    let tree = &v["decision_trees"]["interactive_resources"];
+    let mut config_name = None;
+    walk_interactive_tree(&tree["root"], &mut config_name, 0);
+    let config_name = config_name
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            tree["default_config_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let resources = config_name
+        .and_then(|name| v["interactive_resource_config"][name.as_str()]["interactive_resources"].as_array())
+        .or_else(|| {
+            v["interactive_resource_config"]
+                .as_object()
+                .and_then(|map| map.values().next())
+                .and_then(|cfg| cfg["interactive_resources"].as_array())
+        });
+    resources
+        .map(|list| list.iter().filter_map(parse_interactive_sticker).collect())
+        .unwrap_or_default()
+}
+
+fn parse_small_emojis(v: &Value) -> Vec<SmallEmoji> {
+    let Some(list) = v["emoji_list"].as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter(|e| e["hide"].as_i64().unwrap_or(0) == 0)
+        .filter_map(|e| {
+            let name = e["display_name"].as_str().unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let origin = e["origin_uri"].as_str().unwrap_or("");
+            let id = origin.trim_end_matches(".png").to_string();
+            let url = e["emoji_url"]["url_list"]
+                .as_array()
+                .and_then(|urls| urls.iter().find_map(Value::as_str))
+                .or_else(|| e["emoji_url"]["uri"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if url.is_empty() {
+                return None;
+            }
+            Some(SmallEmoji { id, name, url })
+        })
+        .collect()
+}
 
 #[derive(Debug)]
 pub enum DouyinError {
@@ -138,6 +335,8 @@ pub struct DouyinCtx {
     device: Arc<AsyncMutex<Option<Device>>>,
     flows: Arc<StdMutex<HashMap<String, QrHandle>>>,
     start_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    sticker_cache: Arc<StdMutex<Option<(i64, Vec<StickerItem>)>>>,
+    emoji_cache: Arc<StdMutex<Option<(i64, Vec<SmallEmoji>)>>>,
 }
 
 struct QrFetch {
@@ -207,6 +406,49 @@ fn profile_query(ua: &str, fp: &str, ms_token: &str) -> String {
     q.finish()
 }
 
+/// Query string for the signed web `im/strategy/config` request that returns
+/// the interactive sticker panel (`scenes=["interactive_resources"]`).
+fn interactive_config_query(ua: &str, fp: &str, ms_token: &str) -> String {
+    let chrome_version = ua
+        .split("Chrome/")
+        .nth(1)
+        .and_then(|s| s.split('.').next())
+        .unwrap_or("138");
+    let browser_version = format!("{chrome_version}.0.0.0");
+    let mut q = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in [
+        ("device_platform", "webapp"),
+        ("aid", "1128"),
+        ("app_id", "1128"),
+        ("channel", "channel_pc_web"),
+        ("pc_client_type", "1"),
+        ("version_code", "190500"),
+        ("version_name", "19.5.0"),
+        ("cookie_enabled", "true"),
+        ("screen_width", "1920"),
+        ("screen_height", "1080"),
+        ("browser_language", "zh-CN"),
+        ("browser_platform", "Win32"),
+        ("browser_name", "Chrome"),
+        ("browser_version", browser_version.as_str()),
+        ("browser_online", "true"),
+        ("engine_name", "Blink"),
+        ("engine_version", browser_version.as_str()),
+        ("os_name", "Windows"),
+        ("os_version", "10"),
+        ("cpu_core_num", "8"),
+        ("device_memory", "8"),
+        ("platform", "PC"),
+        ("verifyFp", fp),
+        ("fp", fp),
+        ("msToken", ms_token),
+        ("scenes", "[\"interactive_resources\"]"),
+    ] {
+        q.append_pair(k, v);
+    }
+    q.finish()
+}
+
 impl DouyinCtx {
     pub fn new(cfg: Arc<Config>, db: Db) -> Self {
         let signer = Signer::new(&cfg.signer_url, cfg.signer_token.clone());
@@ -222,6 +464,8 @@ impl DouyinCtx {
             device: Arc::new(AsyncMutex::new(None)),
             flows: Arc::new(StdMutex::new(HashMap::new())),
             start_locks: Arc::new(StdMutex::new(HashMap::new())),
+            sticker_cache: Arc::new(StdMutex::new(None)),
+            emoji_cache: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -360,6 +604,163 @@ impl DouyinCtx {
         )
         .await
         .map_err(Self::map_im_error)
+    }
+
+    /// Fetches Douyin's official interactive sticker panel (the "贴纸" tab:
+    /// 续火花 / 比心 / 在干嘛 …) from the signed web `im/strategy/config` API.
+    pub async fn list_interactive_stickers(
+        &self,
+        user_id: &str,
+    ) -> std::result::Result<Vec<StickerItem>, DouyinError> {
+        let row = self.load_real_session(user_id).await?;
+        let ua = self.signer_ua().await;
+        let (jar, device, dy) = self.stored_client(&row, &ua)?;
+        let ms_token = match jar_cookie(&jar, "msToken").filter(|s| !s.is_empty()) {
+            Some(token) => token,
+            None => self
+                .signer
+                .ms_token()
+                .await
+                .map_err(DouyinError::Other)?,
+        };
+        let fp = jar_cookie(&jar, "s_v_web_id")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| device.s_v_web_id.clone());
+        let cookie = jar_cookie_header(&jar, "https://www.douyin.com/")
+            .map(|raw| proto::ordered_cookie_header(&raw));
+        let query = interactive_config_query(&ua, &fp, &ms_token);
+        let url = format!(
+            "{}{STRATEGY_CONFIG_PATH}?{query}",
+            self.cfg.douyin_web_base.trim_end_matches('/')
+        );
+        let mut headers = HashMap::new();
+        headers.insert(
+            "accept".to_string(),
+            "application/json, text/plain, */*".to_string(),
+        );
+        headers.insert("accept-language".to_string(), "zh-CN".to_string());
+        headers.insert("referer".to_string(), "https://www.douyin.com/".to_string());
+        let signed = self
+            .signer
+            .sign_request(&url, "GET", None, &headers, cookie.as_deref())
+            .await
+            .map_err(|e| DouyinError::Other(e.context("sign strategy/config request")))?;
+        let mut req = dy
+            .get(&signed.url)
+            .header("accept", "application/json, text/plain, */*")
+            .header("accept-language", "zh-CN")
+            .header("referer", "https://www.douyin.com/");
+        if let Some(c) = cookie.as_deref() {
+            req = req.header("cookie", c);
+        }
+        let resp = req.send().await.map_err(|e| {
+            DouyinError::Other(anyhow::Error::new(e).context("request im/strategy/config"))
+        })?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| DouyinError::Other(e.into()))?;
+        if !status.is_success() {
+            return Err(DouyinError::Other(anyhow!(
+                "im/strategy/config http {status}"
+            )));
+        }
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            DouyinError::Rejected(
+                "抖音表情列表返回异常（可能触发了安全验证），请稍后重试".to_string(),
+            )
+        })?;
+        let code = v["status_code"].as_i64().unwrap_or(0);
+        if code == 8 {
+            return Err(DouyinError::Rejected(
+                "抖音登录已失效，请重新扫码或密码登录".to_string(),
+            ));
+        }
+        if code != 0 {
+            let msg = v["status_msg"].as_str().unwrap_or("").trim().to_string();
+            return Err(DouyinError::Rejected(if msg.is_empty() {
+                format!("获取抖音表情列表失败（status_code={code}）")
+            } else {
+                format!("获取抖音表情列表失败：{msg}")
+            }));
+        }
+        let items = parse_interactive_stickers(&v);
+        let mut cache = self.sticker_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *cache = Some((now_ms(), items.clone()));
+        Ok(items)
+    }
+
+    /// Sticker panel items, cached briefly. Used when resolving a stored
+    /// sticker id to a fresh signed CDN link at send time.
+    async fn cached_stickers(
+        &self,
+        user_id: &str,
+    ) -> std::result::Result<Vec<StickerItem>, DouyinError> {
+        let cached = self
+            .sticker_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some((at, items)) = cached {
+            if now_ms() - at < STICKER_CACHE_TTL_MS {
+                return Ok(items);
+            }
+        }
+        self.list_interactive_stickers(user_id).await
+    }
+
+    /// Douyin's small emoji panel (`/aweme/v1/web/emoji/list/`). These emojis
+    /// are sent as text tokens like `[微笑]`, not as rich sticker messages.
+    pub async fn list_emojis(&self) -> std::result::Result<Vec<SmallEmoji>, DouyinError> {
+        let cached = self
+            .emoji_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some((at, items)) = cached {
+            if now_ms() - at < EMOJI_CACHE_TTL_MS {
+                return Ok(items);
+            }
+        }
+        let ua = self.signer_ua().await;
+        let url = format!(
+            "{}{}",
+            self.cfg.douyin_web_base.trim_end_matches('/'),
+            EMOJI_LIST_PATH
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("user-agent", ua)
+            .header("accept", "application/json, text/plain, */*")
+            .header("accept-language", "zh-CN")
+            .header("referer", "https://www.douyin.com/")
+            .send()
+            .await
+            .map_err(|e| {
+                DouyinError::Other(anyhow::Error::new(e).context("request emoji/list"))
+            })?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| DouyinError::Other(e.into()))?;
+        if !status.is_success() {
+            return Err(DouyinError::Other(anyhow!("emoji/list http {status}")));
+        }
+        let v: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| DouyinError::Rejected("抖音小表情列表返回异常".to_string()))?;
+        let code = v["status_code"].as_i64().unwrap_or(0);
+        if code != 0 {
+            return Err(DouyinError::Rejected(format!(
+                "获取抖音小表情失败（status_code={code}）"
+            )));
+        }
+        let items = parse_small_emojis(&v);
+        let mut cache = self.emoji_cache.lock().unwrap_or_else(|p| p.into_inner());
+        *cache = Some((now_ms(), items.clone()));
+        Ok(items)
     }
 
     /// Best-effort display-name/avatar lookup for direct-chat peers (web
@@ -967,24 +1368,54 @@ impl DouyinCtx {
         Ok(account)
     }
 
-    /// Sends a text message to a spark. Requires a stored Douyin session and a
-    /// bound conversation id.
+    /// Sends a text or sticker message to a spark. Requires a stored Douyin
+    /// session and a bound conversation id.
     pub async fn send_message(
         &self,
         user_id: &str,
         spark: &Spark,
-        text: &str,
+        message: &SparkMessage,
     ) -> std::result::Result<(), String> {
-        self.try_send_message(user_id, spark, text)
+        self.try_send_message(user_id, spark, message)
             .await
             .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Resolves a chosen sticker to its current signed CDN link from the live
+    /// panel: match by sticker id, name or stored URL; multi-variant stickers
+    /// (dice / rock-paper-scissors) pick a random outcome. Falls back to the
+    /// stored link when the panel cannot be refreshed.
+    async fn resolve_sticker_url(
+        &self,
+        user_id: &str,
+        sticker: &crate::domain::models::StickerMessage,
+    ) -> String {
+        match self.cached_stickers(user_id).await {
+            Ok(items) => {
+                if let Some(found) = items.iter().find(|item| {
+                    item.id == sticker.sticker_id
+                        || item.url == sticker.url
+                        || (!sticker.name.is_empty() && item.name == sticker.name)
+                }) {
+                    if !found.variants.is_empty() {
+                        let idx = rand::random_range(0..found.variants.len());
+                        return found.variants[idx].clone();
+                    }
+                    return found.url.clone();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "refresh sticker link failed; using stored link");
+            }
+        }
+        sticker.url.clone()
     }
 
     async fn try_send_message(
         &self,
         user_id: &str,
         spark: &Spark,
-        text: &str,
+        message: &SparkMessage,
     ) -> Result<()> {
         let row = self
             .db
@@ -1000,6 +1431,24 @@ impl DouyinCtx {
             .ok_or_else(|| {
                 anyhow!("该好友尚未绑定真实抖音会话，请重新添加后再试")
             })?;
+        let (message_type, content) = match message {
+            SparkMessage::Text(text) => (proto::MSG_TYPE_TEXT, proto::text_content(text)?),
+            SparkMessage::Sticker(sticker) => {
+                let url = self.resolve_sticker_url(user_id, sticker).await;
+                if !is_allowed_sticker_url(&url) {
+                    bail!("贴纸链接无效，请重新选择表情");
+                }
+                (
+                    proto::MSG_TYPE_EMOJI,
+                    proto::sticker_content(
+                        &url,
+                        &sticker.name,
+                        sticker.width.unwrap_or(100),
+                        sticker.height.unwrap_or(100),
+                    )?,
+                )
+            }
+        };
         let health = self
             .signer
             .health()
@@ -1021,10 +1470,13 @@ impl DouyinCtx {
             &device,
             &health.ua,
             &self.cfg.douyin_imapi_base,
+            &self.cfg.douyin_web_base,
             conversation_id,
             short_id,
             conv_type,
-            text,
+            message_type,
+            &content,
+            self.cfg.douyin_im_report_access_key.as_deref(),
         )
         .await?;
         // Deliberately no cookie write-back: a concurrent reconnect may have
@@ -1572,5 +2024,160 @@ mod tests {
     #[test]
     fn profile_self_without_user_yields_none() {
         assert!(parse_profile_self(&json!({"status_code": 2, "user": null})).is_none());
+    }
+
+    #[test]
+    fn parses_interactive_stickers_from_strategy_config() {
+        let v = json!({
+            "status_code": 0,
+            "decision_trees": {
+                "interactive_resources": {
+                    "root": {
+                        "node_type": "hit_node",
+                        "node_attribute": "app_id",
+                        "node_value": "true",
+                        "config_name": "cfg-main"
+                    },
+                    "default_config_name": ""
+                }
+            },
+            "interactive_resource_config": {
+                "cfg-main": {
+                    "interactive_resources": [
+                        {
+                            "display_name": "续火花",
+                            "static_url": "https://p3-sign.douyinpic.com/obj/im-resource/1687263281313-ts-e7bbade781abe88ab12e706e67?s=im_111&static=1",
+                            "animate_url": "https://p26-sign.douyinpic.com/obj/im-resource/1687263281313-ts-e7bbade781abe88ab12e706e67?s=im_111&animate=1",
+                            "animate_type": "png",
+                            "width": 100, "height": 100, "resource_type": 4
+                        },
+                        {
+                            "display_name": "摇骰子",
+                            "static_url": "https://p11-sign.douyinpic.com/obj/im-resource/dice.png",
+                            "animate_url": "https://p11-sign.douyinpic.com/obj/im-resource/dice.webp",
+                            "width": 100, "height": 100, "resource_type": 5,
+                            "static_url_list": [
+                                {"static_url": "https://p11-sign.douyinpic.com/obj/im-resource/dice-1.png"},
+                                {"static_url": "https://p11-sign.douyinpic.com/obj/im-resource/dice-6.png"}
+                            ]
+                        },
+                        {
+                            "display_name": "毁灭博士",
+                            "static_url": "https://p3-aweme-im-img.byteimg.com/tos-cn-i-7lppr0tkux/abc.webp~tplv-7lppr0tkux-image.image",
+                            "animate_url": "https://p3-aweme-im-img.byteimg.com/tos-cn-i-7lppr0tkux/def.webp~tplv-7lppr0tkux-image.image",
+                            "width": 200, "height": 200, "resource_type": 2,
+                            "visible_start_time": 1796961600, "visible_end_time": 1797825600
+                        },
+                        {
+                            "display_name": "外链",
+                            "animate_url": "https://evil.example/obj/im-resource/x"
+                        },
+                        {
+                            "display_name": "",
+                            "animate_url": "https://p3-sign.douyinpic.com/obj/im-resource/y"
+                        }
+                    ]
+                },
+                "cfg-other": {
+                    "interactive_resources": [
+                        {"display_name": "不应选中", "animate_url": "https://p3-sign.douyinpic.com/obj/im-resource/other.png"}
+                    ]
+                }
+            }
+        });
+        let items = parse_interactive_stickers(&v);
+        assert_eq!(items.len(), 3, "items={items:?}");
+        assert_eq!(items[0].name, "续火花");
+        assert!(items[0].animated);
+        assert!(items[0].url.contains("animate=1"));
+        assert_eq!(
+            items[0].id,
+            "obj/im-resource/1687263281313-ts-e7bbade781abe88ab12e706e67"
+        );
+        assert_eq!((items[0].width, items[0].height), (100, 100));
+        assert!(items[0].variants.is_empty());
+
+        assert_eq!(items[1].name, "摇骰子");
+        assert_eq!(items[1].variants.len(), 2);
+        assert!(items[1].variants[0].ends_with("dice-1.png"));
+        assert!(items[1].variants[1].ends_with("dice-6.png"));
+
+        assert_eq!(items[2].name, "毁灭博士");
+        assert!(items[2].url.contains("p3-aweme-im-img.byteimg.com"));
+        assert_eq!((items[2].width, items[2].height), (200, 200));
+    }
+
+    #[test]
+    fn interactive_sticker_tree_walk_follows_matching_sub_nodes() {
+        let v = json!({
+            "decision_trees": {
+                "interactive_resources": {
+                    "root": {
+                        "node_type": "hit_node",
+                        "node_attribute": "default",
+                        "node_value": "true",
+                        "sub_node": [
+                            {"node_type": "hit_node", "node_attribute": "app_id", "node_value": "true", "config_name": "cfg-target"},
+                            {"node_type": "hit_node", "node_attribute": "app_id", "node_value": "false", "config_name": "cfg-skip"}
+                        ]
+                    },
+                    "default_config_name": "cfg-fallback"
+                }
+            },
+            "interactive_resource_config": {
+                "cfg-target": {
+                    "interactive_resources": [
+                        {"display_name": "比心", "animate_url": "https://p26-sign.douyinpic.com/obj/im-resource/bixin.png"}
+                    ]
+                },
+                "cfg-fallback": {
+                    "interactive_resources": [
+                        {"display_name": "回退", "animate_url": "https://p26-sign.douyinpic.com/obj/im-resource/fallback.png"}
+                    ]
+                }
+            }
+        });
+        let items = parse_interactive_stickers(&v);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "比心");
+    }
+
+    #[test]
+    fn parses_small_emojis_and_filters_hidden_entries() {
+        let v = json!({
+            "status_code": 0,
+            "emoji_list": [
+                {
+                    "origin_uri": "weixiao.png",
+                    "display_name": "[微笑]",
+                    "hide": 0,
+                    "emoji_url": {"uri": "tos-cn-i-x/abc", "url_list": ["https://p3-pc-sign.douyinpic.com/obj/tos-cn-i-x/abc"]}
+                },
+                {"origin_uri": "hidden.png", "display_name": "[隐藏]", "hide": 1, "emoji_url": {"url_list": ["https://p3.douyinpic.com/obj/x"]}},
+                {"origin_uri": "noname.png", "display_name": "", "hide": 0, "emoji_url": {"url_list": ["https://p3.douyinpic.com/obj/y"]}}
+            ]
+        });
+        let items = parse_small_emojis(&v);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "weixiao");
+        assert_eq!(items[0].name, "[微笑]");
+        assert!(items[0].url.contains("douyinpic.com/obj/"));
+    }
+
+    #[test]
+    fn sticker_urls_must_be_douyin_cdn_links() {
+        assert!(is_allowed_sticker_url(
+            "https://p11-sign.douyinpic.com/obj/im-resource/1687263281313-ts-abc?s=im_111"
+        ));
+        assert!(is_allowed_sticker_url(
+            "https://p3-aweme-im-img.byteimg.com/tos-cn-i-7lppr0tkux/def.webp~tplv-7lppr0tkux-image.image"
+        ));
+        assert!(is_allowed_sticker_url(
+            "https://p3-pc-sign.douyinpic.com/obj/tos-cn-i-x/abc"
+        ));
+        assert!(!is_allowed_sticker_url("https://evil.example/obj/im-resource/x"));
+        assert!(!is_allowed_sticker_url("javascript:alert(1)"));
+        assert!(!is_allowed_sticker_url("https://p3-sign.douyinpic.com/"));
+        assert!(!is_allowed_sticker_url("not a url"));
     }
 }

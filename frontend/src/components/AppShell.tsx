@@ -173,7 +173,7 @@ function SidebarBody({
         {active && (
           <motion.span
             layoutId={`nav-pill-${scope}`}
-            className="absolute inset-0 -z-10 rounded-md bg-card shadow-xs"
+            className="absolute inset-0 -z-10 rounded-md bg-card shadow-xs dark:bg-secondary dark:ring-1 dark:ring-white/10"
             transition={SPRING_SOFT}
             aria-hidden="true"
           />
@@ -393,7 +393,7 @@ export function AppShell({
         <main
           id="main-content"
           tabIndex={-1}
-          className="mx-auto w-full max-w-[1240px] px-4 pb-14 pt-6 outline-none sm:px-6 lg:px-9 lg:pb-16 lg:pt-8"
+          className="mx-auto w-full max-w-[1800px] px-4 pb-14 pt-6 outline-none sm:px-6 lg:px-9 lg:pb-16 lg:pt-8"
         >
           <p role="status" aria-live="polite" className="sr-only">
             {t(`nav.${view}` as TranslationKey)}

@@ -4,23 +4,33 @@ import {
   Pencil,
   Plus,
   Search,
+  Send,
   Sparkles,
   UsersRound,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import type { AppState, Schedule, Spark, ToastFn } from '../lib/types'
+import type { AppState, Schedule, Spark, SparkStatus, ToastFn } from '../lib/types'
 import {
   dayLabel,
   describeDays,
   messageAt,
+  messagePreview,
   nextSendForSchedule,
   pad2,
 } from '../lib/format'
 import { useNow } from '../lib/hooks'
 import { useI18n } from '../lib/i18n'
+import {
+  SPARK_STATUS_ORDER,
+  resolveSparkStatus,
+  sparkFlameColor,
+  sparkStatusMeta,
+} from '../lib/sparkStatus'
+import { cn } from '../lib/utils'
 import { EASE_OUT, SPRING_POP, fadeUpItem, staggerContainer } from '../lib/motion'
 import { AddSparkModal } from '../components/AddSparkModal'
+import { MessagePreview } from '../components/MessagePreview'
 import { ScheduleModal } from '../components/ScheduleModal'
 import {
   Avatar,
@@ -39,22 +49,26 @@ export function SparksPage({
   state,
   toggleSchedule,
   saveSchedule,
-  addSpark,
+  addSparks,
+  sendNow,
   toast,
 }: {
   state: AppState
   toggleSchedule: (scheduleId: string, enabled?: boolean) => Promise<boolean>
   saveSchedule: (schedule: Schedule) => Promise<boolean>
-  addSpark: (spark: Spark, schedule: Schedule) => Promise<boolean>
+  addSparks: (entries: Array<{ spark: Spark; schedule: Schedule }>) => Promise<boolean>
+  sendNow: (scheduleId: string) => Promise<boolean>
   toast: ToastFn
 }) {
   const now = useNow(30_000)
   const { locale, t } = useI18n()
   const { sparks, schedules, history } = state
   const [filter, setFilter] = useState<Filter>('all')
+  const [statusFilter, setStatusFilter] = useState<SparkStatus | 'all'>('all')
   const [query, setQuery] = useState('')
   const [addOpen, setAddOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [sendingId, setSendingId] = useState<string | null>(null)
 
   const scheduleBySpark = new Map(schedules.map((schedule) => [schedule.sparkId, schedule]))
   const activeCount = sparks.filter((spark) => scheduleBySpark.get(spark.id)?.enabled).length
@@ -64,6 +78,17 @@ export function SparksPage({
     all: sparks.length,
     active: activeCount,
     paused: pausedCount,
+  }
+  const statusCounts: Record<SparkStatus, number> = {
+    lit: 0,
+    unlit: 0,
+    rekindling: 0,
+    pending: 0,
+    none: 0,
+  }
+  for (const spark of sparks) {
+    const status = resolveSparkStatus(spark, now)
+    if (status) statusCounts[status] += 1
   }
   const FILTERS: Array<{ id: Filter; label: string }> = [
     { id: 'all', label: t('sparks.filterAll') },
@@ -77,6 +102,7 @@ export function SparksPage({
     const enabled = Boolean(schedule?.enabled)
     if (filter === 'active' && !enabled) return false
     if (filter === 'paused' && enabled) return false
+    if (statusFilter !== 'all' && resolveSparkStatus(spark, now) !== statusFilter) return false
     if (!normalizedQuery) return true
     return spark.name.toLowerCase().includes(normalizedQuery)
   })
@@ -103,14 +129,46 @@ export function SparksPage({
     }
   }
 
-  const handleAdd = async (spark: Spark, schedule: Schedule) => {
-    if (!(await addSpark(spark, schedule))) return
+  const handleSendNow = async (spark: Spark, schedule: Schedule) => {
+    if (schedule.messages.length === 0) {
+      toast(t('sparks.sendNowEmpty'))
+      return
+    }
+    const message = messageAt(schedule)
+    setSendingId(schedule.id)
+    try {
+      if (await sendNow(schedule.id)) {
+        toast(t('sparks.sendNowToast'), {
+          description: t('sparks.sendNowToastDesc', {
+            name: spark.name,
+            message: messagePreview(message),
+          }),
+        })
+      }
+    } finally {
+      setSendingId(null)
+    }
+  }
+
+  const handleAdd = async (entries: Array<{ spark: Spark; schedule: Schedule }>) => {
+    if (entries.length === 0 || !(await addSparks(entries))) return
     setAddOpen(false)
-    toast(t('toast.guardStarted'), {
-      description: t('toast.guardStartedDesc', {
-        name: spark.name,
-        days: describeDays(schedule.days, locale),
-        time: schedule.time,
+    const first = entries[0]
+    if (entries.length === 1) {
+      toast(t('toast.guardStarted'), {
+        description: t('toast.guardStartedDesc', {
+          name: first.spark.name,
+          days: describeDays(first.schedule.days, locale),
+          time: first.schedule.time,
+        }),
+      })
+      return
+    }
+    toast(t('toast.guardStartedMulti', { count: entries.length }), {
+      description: t('toast.guardStartedMultiDesc', {
+        count: entries.length,
+        days: describeDays(first.schedule.days, locale),
+        time: first.schedule.time,
       }),
     })
   }
@@ -131,6 +189,7 @@ export function SparksPage({
 
   const resetFilters = () => {
     setFilter('all')
+    setStatusFilter('all')
     setQuery('')
   }
 
@@ -140,7 +199,6 @@ export function SparksPage({
       <motion.div variants={fadeUpItem}>
       <PageHeader
         title={t('sparks.title')}
-        subtitle={t('sparks.subtitle')}
         actions={
           <Button variant="brand" iconLeft={<Plus aria-hidden="true" />} onClick={() => setAddOpen(true)}>
             {t('common.addGuard')}
@@ -203,6 +261,35 @@ export function SparksPage({
         </div>
       </motion.div>
 
+      <motion.div
+        variants={fadeUpItem}
+        role="group"
+        aria-label={t('sparks.statusFilterAria')}
+        className="flex flex-wrap items-center gap-1.5 pb-4"
+      >
+        {SPARK_STATUS_ORDER.map((status) => {
+          const meta = sparkStatusMeta(status, undefined, t)
+          const active = statusFilter === status
+          return (
+            <button
+              key={status}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setStatusFilter(active ? 'all' : status)}
+              className={cn(
+                'cursor-pointer rounded-full outline-none transition-transform duration-150 hover:-translate-y-px focus-visible:ring-2 focus-visible:ring-ring/35',
+                active && 'ring-2 ring-ring/60 ring-offset-1 ring-offset-background',
+              )}
+            >
+              <Badge tone={meta.tone} dot={meta.dot} className="px-2 py-0.5 text-[12px]">
+                {meta.label}
+                <span className="ms-0.5 tabular-nums opacity-70">{statusCounts[status]}</span>
+              </Badge>
+            </button>
+          )
+        })}
+      </motion.div>
+
       {visible.length === 0 ? (
         <EmptyState
           icon={normalizedQuery ? <Search aria-hidden="true" /> : <UsersRound aria-hidden="true" />}
@@ -229,7 +316,7 @@ export function SparksPage({
           }
         />
       ) : (
-        <motion.div layout className="grid gap-4 md:grid-cols-2">
+        <motion.div layout className="grid gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
           <AnimatePresence mode="popLayout" initial={false}>
           {visible.map((spark, index) => {
             const schedule = scheduleBySpark.get(spark.id)
@@ -238,12 +325,25 @@ export function SparksPage({
             const next = enabled ? nextSendForSchedule(schedule, history, now) : null
             const today = new Date(now).getDay()
             const restingToday = enabled && !schedule.days.includes(today)
-            const status =
-              !enabled
-                ? { label: t('sparks.statusPaused'), tone: 'neutral' as const, dot: false }
-                : restingToday
-                  ? { label: t('sparks.statusResting'), tone: 'info' as const, dot: false }
-                  : { label: t('sparks.statusGuarding'), tone: 'success' as const, dot: true }
+            const sparkStatus = resolveSparkStatus(spark, now)
+            const sparkMeta = sparkStatusMeta(sparkStatus, spark.sparkStatusText, t)
+            const scheduleBadge = !enabled
+              ? { label: t('sparks.statusPaused'), tone: 'neutral' as const, dot: false }
+              : restingToday
+                ? { label: t('sparks.statusResting'), tone: 'info' as const, dot: false }
+                : null
+            const flameMotion =
+              sparkStatus === 'lit'
+                ? {
+                    animate: { scale: [1, 1.14, 0.96, 1], rotate: [0, 7, -4, 0] },
+                    transition: { duration: 2.8, repeat: Infinity, ease: 'easeInOut' as const },
+                  }
+                : sparkStatus === 'rekindling'
+                  ? {
+                      animate: { scale: [1, 1.1, 1], rotate: 0 },
+                      transition: { duration: 1.8, repeat: Infinity, ease: 'easeInOut' as const },
+                    }
+                  : { animate: { scale: 1, rotate: 0 }, transition: { duration: 0.2 } }
 
             return (
               <motion.div
@@ -266,18 +366,23 @@ export function SparksPage({
               >
               <Card
                 as="article"
-                className="flex h-full flex-col p-5 transition-shadow duration-200 hover:shadow-md"
+                className="flex h-full flex-col p-3.5 @container transition-shadow duration-200 hover:shadow-md"
               >
-                <div className="flex items-start gap-3">
-                  <Avatar name={spark.name} tone={spark.tone} size={44} />
+                <div className="flex items-center gap-2.5">
+                  <Avatar name={spark.name} tone={spark.tone} size={34} src={spark.avatar} />
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <h2 className="m-0 truncate text-[16px] font-semibold leading-6 tracking-[-0.01em] text-foreground">
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <h2 className="m-0 truncate text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">
                         {spark.name}
                       </h2>
-                      <Badge tone={status.tone} dot={status.dot}>
-                        {status.label}
+                      <Badge tone={sparkMeta.tone} dot={sparkMeta.dot}>
+                        {sparkMeta.label}
                       </Badge>
+                      {scheduleBadge && (
+                        <Badge tone={scheduleBadge.tone} dot={scheduleBadge.dot}>
+                          {scheduleBadge.label}
+                        </Badge>
+                      )}
                     </div>
                   </div>
                   <Switch
@@ -291,27 +396,27 @@ export function SparksPage({
                   />
                 </div>
 
-                <div className="mt-5 flex items-end justify-between gap-3">
+                <div className="mt-3 flex items-end justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <motion.span
                       className="inline-flex"
-                      animate={{ scale: [1, 1.14, 0.96, 1], rotate: [0, 7, -4, 0] }}
-                      transition={{ duration: 2.8, repeat: Infinity, ease: 'easeInOut' }}
+                      animate={flameMotion.animate}
+                      transition={flameMotion.transition}
                       aria-hidden="true"
                     >
-                      <SparkGlyph className="size-5 text-ember" />
+                      <SparkGlyph className={cn('size-4', sparkFlameColor(sparkStatus))} />
                     </motion.span>
-                    <span className="tabular-nums text-[34px] font-medium leading-none tracking-[-0.04em] text-foreground">
+                    <span className="tabular-nums text-[26px] font-medium leading-none tracking-[-0.04em] text-foreground">
                       {spark.streak === 0 ? t('sparks.newBadge') : spark.streak}
                     </span>
-                    <span className="pb-0.5 text-[13px] text-secondary-foreground">
+                    <span className="pb-0.5 text-[12px] text-secondary-foreground">
                       {spark.streak === 0 ? t('sparks.startGuarding') : t('sparks.daysStreak')}
                     </span>
                   </div>
-                  <div className="text-right text-[13px] text-muted-foreground">
+                  <div className="text-right text-[12px] text-muted-foreground">
                     {enabled && next ? (
                       <>
-                        <span className="block text-[12px]">{t('sparks.nextSend')}</span>
+                        <span className="block text-[11px]">{t('sparks.nextSend')}</span>
                         <span className="mt-0.5 block tabular-nums font-medium text-foreground">
                           {dayLabel(next.getTime(), now, locale)} {pad2(next.getHours())}:{pad2(next.getMinutes())}
                         </span>
@@ -324,34 +429,47 @@ export function SparksPage({
                   </div>
                 </div>
 
-                <div className="mb-4 mt-4 rounded-md bg-muted px-3 py-2.5">
-                  <div className="flex items-center justify-between gap-2 text-[12px] text-secondary-foreground">
+                <div className="mb-3 mt-3 rounded-md bg-muted px-2.5 py-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-secondary-foreground">
                     <span className="inline-flex items-center gap-1">
                       <Sparkles className="size-3" aria-hidden="true" />
                       {t('sparks.nextMessage')}
                     </span>
                     <span className="tabular-nums">{t('sparks.rotationCount', { count: schedule.messages.length })}</span>
                   </div>
-                  <p className="m-0 mt-1 line-clamp-2 text-sm leading-5 text-secondary-foreground">
-                    “{messageAt(schedule)}”
+                  <p className="m-0 mt-0.5 line-clamp-2 text-[13px] leading-[18px] text-secondary-foreground">
+                    <MessagePreview message={messageAt(schedule)} />
                   </p>
                 </div>
 
-                <div className="mt-auto flex items-center justify-between gap-3 border-t border-border pt-3.5">
-                  <span className="inline-flex min-w-0 items-center gap-1.5 text-[13px] text-muted-foreground">
+                <div className="mt-auto flex flex-wrap items-center justify-between gap-x-2 gap-y-2 border-t border-border pt-2.5">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 text-[12px] text-muted-foreground">
                     <Clock3 className="size-3.5 shrink-0" aria-hidden="true" />
                     <span className="truncate">
                       {describeDays(schedule.days, locale)} · {schedule.time}
                     </span>
                   </span>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    iconLeft={<Pencil aria-hidden="true" />}
-                    onClick={() => setEditingId(spark.id)}
-                  >
-                    {t('common.adjustPlan')}
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1 @max-[340px]:grid @max-[340px]:w-full @max-[340px]:grid-cols-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={sendingId === schedule.id}
+                      disabled={sendingId !== null}
+                      aria-label={t('sparks.sendNowAria', { name: spark.name })}
+                      iconLeft={<Send aria-hidden="true" />}
+                      onClick={() => handleSendNow(spark, schedule)}
+                    >
+                      {t('sparks.sendNow')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      iconLeft={<Pencil aria-hidden="true" />}
+                      onClick={() => setEditingId(spark.id)}
+                    >
+                      {t('common.adjustPlan')}
+                    </Button>
+                  </div>
                 </div>
               </Card>
               </motion.div>
@@ -361,12 +479,6 @@ export function SparksPage({
         </motion.div>
       )}
 
-      <motion.div variants={fadeUpItem} initial="hidden" animate="show" className="mt-5 flex items-start gap-2 text-[13px] text-muted-foreground">
-        <Sparkles className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-        <p className="m-0">
-          {t('sparks.footerNote')}
-        </p>
-      </motion.div>
       </motion.div>
 
       <AddSparkModal

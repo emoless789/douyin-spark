@@ -2,6 +2,9 @@ export type View = 'today' | 'sparks' | 'schedules' | 'history' | 'douyin' | 'se
 
 export type SparkTone = 'moss' | 'sky' | 'clay' | 'plum' | 'teal' | 'stone'
 
+/** Douyin 火花 lifecycle synced from the chat list. */
+export type SparkStatus = 'none' | 'lit' | 'unlit' | 'rekindling' | 'pending'
+
 export type DeliveryStatus = 'sent' | 'failed'
 
 export type DouyinLoginMethod = 'qr' | 'password' | 'sms'
@@ -12,6 +15,12 @@ export interface Spark {
   douyinId: string
   tone: SparkTone
   streak: number
+  /** Latest 火花 status synced from Douyin. Missing until the first sync. */
+  sparkStatus?: SparkStatus
+  /** Douyin's own status copy, e.g. `重燃中 1/3` or `2 天后消失`. */
+  sparkStatusText?: string
+  /** Unix ms when the current status window ends (typically the next local midnight). */
+  sparkStatusUntil?: number
   /** Douyin profile picture, refreshed from the chat list for real contacts. */
   avatar?: string
   /** Douyin IM conversation id; only set for contacts bound to a real Douyin conversation. */
@@ -22,6 +31,19 @@ export interface Spark {
   conversationType?: number
 }
 
+/** A Douyin built-in sticker from the chat emoji panel, sent as a rich message. */
+export interface StickerMessage {
+  kind: 'sticker'
+  stickerId: string
+  name: string
+  url: string
+  width?: number
+  height?: number
+}
+
+/** One scheduled message: plain custom text or a Douyin sticker. */
+export type SparkMessage = string | StickerMessage
+
 export interface Schedule {
   id: string
   sparkId: string
@@ -29,7 +51,7 @@ export interface Schedule {
   time: string
   /** JavaScript day indexes (0 = Sunday) */
   days: number[]
-  messages: string[]
+  messages: SparkMessage[]
   enabled: boolean
   nextIndex: number
   createdAt: number
@@ -41,7 +63,7 @@ export interface Delivery {
   id: string
   scheduleId: string
   sparkId: string
-  message: string
+  message: SparkMessage
   status: DeliveryStatus
   scheduledFor: number
   sentAt: number

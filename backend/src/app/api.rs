@@ -4,11 +4,12 @@ use crate::middleware::auth::{
 };
 use crate::common::error::ApiError;
 use crate::domain::models::{
-    Delivery, DouyinAccount, Schedule, Spark, TONES, User, WorkspaceView, message_at,
+    Delivery, DouyinAccount, Schedule, Spark, SparkMessage, SparkStatus, StickerMessage, TONES,
+    User, WorkspaceData, WorkspaceView, message_at,
 };
 use crate::domain::seed;
 use crate::app::state::AppState;
-use crate::domain::time_util::{is_same_local_day, is_valid_time};
+use crate::domain::time_util::is_valid_time;
 use crate::common::util::now_ms;
 use axum::Json;
 use axum::extract::{
@@ -134,7 +135,7 @@ fn clean_days(raw: &[u8]) -> Result<Vec<u8>, ApiError> {
     Ok(days)
 }
 
-fn clean_messages(raw: &[String]) -> Result<Vec<String>, ApiError> {
+fn clean_messages(raw: &[SparkMessage]) -> Result<Vec<SparkMessage>, ApiError> {
     if raw.is_empty() {
         return Err(ApiError::bad_request("至少需要一条轮换文案"));
     }
@@ -143,14 +144,42 @@ fn clean_messages(raw: &[String]) -> Result<Vec<String>, ApiError> {
     }
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::bad_request("轮换文案不能为空"));
+        match item {
+            SparkMessage::Text(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err(ApiError::bad_request("轮换文案不能为空"));
+                }
+                if trimmed.chars().count() > 200 {
+                    return Err(ApiError::bad_request("单条文案最多 200 个字符"));
+                }
+                out.push(SparkMessage::Text(trimmed.to_string()));
+            }
+            SparkMessage::Sticker(sticker) => {
+                let sticker_id = sticker.sticker_id.trim();
+                if sticker_id.is_empty() || sticker_id.chars().count() > 128 {
+                    return Err(ApiError::bad_request("表情标识无效"));
+                }
+                let name = sticker.name.trim();
+                if name.chars().count() > 64 {
+                    return Err(ApiError::bad_request("表情名称太长"));
+                }
+                let url = sticker.url.trim();
+                if url.chars().count() > 2048
+                    || !crate::modules::douyin::is_allowed_sticker_url(url)
+                {
+                    return Err(ApiError::bad_request("表情链接无效，请重新选择表情"));
+                }
+                let dim = |value: Option<u32>| value.filter(|n| (1..=1024).contains(n));
+                out.push(SparkMessage::Sticker(StickerMessage {
+                    sticker_id: sticker_id.to_string(),
+                    name: name.to_string(),
+                    url: url.to_string(),
+                    width: dim(sticker.width),
+                    height: dim(sticker.height),
+                }));
+            }
         }
-        if trimmed.chars().count() > 200 {
-            return Err(ApiError::bad_request("单条文案最多 200 个字符"));
-        }
-        out.push(trimmed.to_string());
     }
     Ok(out)
 }
@@ -586,7 +615,7 @@ struct AddSparkReq {
     tone: String,
     time: String,
     days: Vec<u8>,
-    messages: Vec<String>,
+    messages: Vec<SparkMessage>,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -598,15 +627,36 @@ struct AddSparkReq {
     /// 火花 streak read from the Douyin chat list when the friend was picked.
     #[serde(default)]
     streak: Option<i64>,
+    /// 火花 status read from the Douyin chat list when the friend was picked.
+    #[serde(default)]
+    spark_status: Option<SparkStatus>,
+    #[serde(default)]
+    spark_status_text: Option<String>,
+    #[serde(default)]
+    spark_status_until: Option<i64>,
     #[serde(default)]
     avatar: Option<String>,
 }
 
-async fn add_spark(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Json(req): Json<AddSparkReq>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+struct PreparedSpark {
+    name: String,
+    douyin_id: String,
+    tone: String,
+    time: String,
+    days: Vec<u8>,
+    messages: Vec<SparkMessage>,
+    enabled: bool,
+    conversation_id: Option<String>,
+    conversation_short_id: Option<String>,
+    conversation_type: Option<u8>,
+    streak: i64,
+    spark_status: Option<SparkStatus>,
+    spark_status_text: Option<String>,
+    spark_status_until: Option<i64>,
+    avatar: Option<String>,
+}
+
+fn prepare_spark(req: AddSparkReq) -> Result<PreparedSpark, ApiError> {
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad_request("好友备注不能为空"));
@@ -661,48 +711,126 @@ async fn add_spark(
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
         .filter(|s| s.chars().count() <= 2048)
         .map(str::to_string);
-    // Only a bound real conversation can carry a live streak.
+    // Only a bound real conversation can carry a live streak or spark status.
+    let bound = conversation_id.is_some();
     let streak = match (&conversation_id, req.streak) {
         (Some(_), Some(days)) => days.clamp(0, 100_000),
         _ => 0,
     };
-    let now = now_ms();
+    let spark_status = if bound { req.spark_status } else { None };
+    let spark_status_text = if bound {
+        req.spark_status_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 40)
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let spark_status_until = if bound {
+        req.spark_status_until.filter(|ms| *ms > 0)
+    } else {
+        None
+    };
+    Ok(PreparedSpark {
+        name,
+        douyin_id,
+        tone: req.tone,
+        time,
+        days,
+        messages,
+        enabled,
+        conversation_id,
+        conversation_short_id,
+        conversation_type,
+        streak,
+        spark_status,
+        spark_status_text,
+        spark_status_until,
+        avatar,
+    })
+}
 
+fn insert_spark(ws: &mut WorkspaceData, spark: PreparedSpark, now: i64) -> Result<(), ApiError> {
+    if ws.douyin.is_none() {
+        return Err(ApiError::bad_request("请先连接抖音账号"));
+    }
+    if ws.sparks.iter().any(|s| {
+        s.name == spark.name
+            || (!spark.douyin_id.is_empty() && s.douyin_id == spark.douyin_id)
+            || (spark.conversation_id.is_some() && s.conversation_id == spark.conversation_id)
+    }) {
+        return Err(ApiError::conflict("该好友已添加守护"));
+    }
+    let spark_id = format!("spark-{}", Uuid::new_v4().simple());
+    let schedule_id = format!("schedule-{}", Uuid::new_v4().simple());
+    ws.sparks.push(Spark {
+        id: spark_id.clone(),
+        name: spark.name,
+        douyin_id: spark.douyin_id,
+        tone: spark.tone,
+        streak: spark.streak,
+        spark_status: spark.spark_status,
+        spark_status_text: spark.spark_status_text,
+        spark_status_until: spark.spark_status_until,
+        avatar: spark.avatar,
+        conversation_id: spark.conversation_id,
+        conversation_short_id: spark.conversation_short_id,
+        conversation_type: spark.conversation_type,
+    });
+    ws.schedules.push(Schedule {
+        id: schedule_id,
+        spark_id,
+        time: spark.time,
+        days: spark.days,
+        messages: spark.messages,
+        enabled: spark.enabled,
+        next_index: 0,
+        created_at: now,
+        enabled_at: now,
+    });
+    Ok(())
+}
+
+async fn add_spark(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<AddSparkReq>,
+) -> Result<Json<WorkspaceView>, ApiError> {
+    let prepared = prepare_spark(req)?;
+    let now = now_ms();
+    state.db.mutate_workspace(&user.id, |ws| insert_spark(ws, prepared, now)).await?;
+    view_for_user(&state, &user.id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddSparksReq {
+    sparks: Vec<AddSparkReq>,
+}
+
+async fn add_sparks(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<AddSparksReq>,
+) -> Result<Json<WorkspaceView>, ApiError> {
+    if req.sparks.is_empty() {
+        return Err(ApiError::bad_request("请至少选择一位好友"));
+    }
+    if req.sparks.len() > 100 {
+        return Err(ApiError::bad_request("一次最多添加 100 位好友"));
+    }
+    // Validate every entry up front so a bad one doesn't leave a partial batch.
+    let prepared = req
+        .sparks
+        .into_iter()
+        .map(prepare_spark)
+        .collect::<Result<Vec<_>, _>>()?;
+    let now = now_ms();
     state.db.mutate_workspace(&user.id, |ws| {
-        if ws.douyin.is_none() {
-            return Err(ApiError::bad_request("请先连接抖音账号"));
+        for spark in prepared {
+            insert_spark(ws, spark, now)?;
         }
-        if ws.sparks.iter().any(|s| {
-            s.name == name
-                || (!douyin_id.is_empty() && s.douyin_id == douyin_id)
-                || (conversation_id.is_some() && s.conversation_id == conversation_id)
-        }) {
-            return Err(ApiError::conflict("该好友已添加守护"));
-        }
-        let spark_id = format!("spark-{}", Uuid::new_v4().simple());
-        let schedule_id = format!("schedule-{}", Uuid::new_v4().simple());
-        ws.sparks.push(Spark {
-            id: spark_id.clone(),
-            name,
-            douyin_id,
-            tone: req.tone,
-            streak,
-            avatar,
-            conversation_id,
-            conversation_short_id,
-            conversation_type,
-        });
-        ws.schedules.push(Schedule {
-            id: schedule_id,
-            spark_id,
-            time,
-            days,
-            messages,
-            enabled,
-            next_index: 0,
-            created_at: now,
-            enabled_at: now,
-        });
         Ok(())
     }).await?;
     view_for_user(&state, &user.id).await.map(Json)
@@ -713,7 +841,7 @@ async fn add_spark(
 struct SaveScheduleReq {
     time: String,
     days: Vec<u8>,
-    messages: Vec<String>,
+    messages: Vec<SparkMessage>,
     enabled: bool,
 }
 
@@ -803,13 +931,6 @@ async fn send_now(
     let message = message_at(&schedule)
         .ok_or_else(|| ApiError::bad_request("该计划还没有可发送的文案"))?;
     let now = now_ms();
-    if ws
-        .history
-        .iter()
-        .any(|d| d.schedule_id == schedule_id && is_same_local_day(d.scheduled_for, now))
-    {
-        return Err(ApiError::conflict("今天已经发送过了"));
-    }
     let spark = ws
         .sparks
         .iter()
@@ -829,13 +950,6 @@ async fn send_now(
     state.db.mutate_workspace(&user.id, |latest| {
         if latest.douyin.is_none() {
             return Err(ApiError::bad_request("请先连接抖音账号"));
-        }
-        if latest
-            .history
-            .iter()
-            .any(|d| d.schedule_id == schedule_id && is_same_local_day(d.scheduled_for, now))
-        {
-            return Err(ApiError::conflict("今天已经发送过了"));
         }
         latest.history.push(Delivery {
             id: format!("delivery-{}", Uuid::new_v4().simple()),
@@ -1091,6 +1205,34 @@ async fn douyin_chats(
     Ok(Json(json!({ "chats": chats })))
 }
 
+async fn douyin_stickers(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<Value>, ApiError> {
+    enforce_rate(&state, "douyin_stickers_user", &user.id, 60, 300_000)?;
+    load_connected_account(&state, &user.id).await?;
+    // Small emojis are public and always available; the sticker panel needs
+    // the connected account's cookies and may be rate-limited upstream, so
+    // degrade to an empty panel with a reason instead of failing the request.
+    let emojis = state.douyin.list_emojis().await.unwrap_or_default();
+    match state.douyin.list_interactive_stickers(&user.id).await {
+        Ok(stickers) => Ok(Json(json!({
+            "stickers": stickers,
+            "emojis": emojis,
+        }))),
+        Err(err) => {
+            if emojis.is_empty() {
+                return Err(err.into());
+            }
+            Ok(Json(json!({
+                "stickers": [],
+                "emojis": emojis,
+                "stickersError": err.to_string(),
+            })))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MessagesQuery {
@@ -1298,6 +1440,7 @@ pub fn app(state: AppState) -> Router {
         .route("/workspace/profile", patch(update_profile))
         .route("/workspace/prefs", patch(update_prefs))
         .route("/sparks", post(add_spark))
+        .route("/sparks/batch", post(add_sparks))
         .route("/schedules/{id}", put(save_schedule))
         .route("/schedules/{id}/toggle", post(toggle_schedule))
         .route("/schedules/{id}/send", post(send_now))
@@ -1306,6 +1449,7 @@ pub fn app(state: AppState) -> Router {
         .route("/douyin/qr/status", get(douyin_qr_status))
         .route("/douyin/qr/image", get(douyin_qr_image))
         .route("/douyin/password", post(douyin_password))
+        .route("/douyin/stickers", get(douyin_stickers))
         .route("/douyin/chats", get(douyin_chats))
         .route("/douyin/chats/messages", get(douyin_chat_messages))
         .route("/douyin/chats/read", post(douyin_chat_read))

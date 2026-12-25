@@ -1,5 +1,6 @@
 import { http } from './api'
 import type { Locale } from './i18n'
+import type { SparkMessage } from './types'
 
 export interface Counts {
   sends: number
@@ -88,7 +89,7 @@ export interface AdminSchedule {
   sparkId: string
   time: string
   days: number[]
-  messages: string[]
+  messages: SparkMessage[]
   enabled: boolean
   nextIndex: number
 }
@@ -97,7 +98,7 @@ export interface AdminDelivery {
   id: string
   scheduleId: string
   sparkId: string
-  message: string
+  message: SparkMessage
   status: 'sent' | 'failed' | string
   scheduledFor: number
   sentAt: number

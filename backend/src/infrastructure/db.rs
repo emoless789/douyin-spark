@@ -534,7 +534,7 @@ impl Db {
                 .bind(user_id)
                 .bind(&d.schedule_id)
                 .bind(&d.spark_id)
-                .bind(&d.message)
+                .bind(d.message.preview())
                 .bind(&d.status)
                 .bind(&d.error)
                 .bind(d.scheduled_for)

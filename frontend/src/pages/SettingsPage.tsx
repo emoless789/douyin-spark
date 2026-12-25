@@ -96,11 +96,12 @@ export function SettingsPage({
   }
 
   return (
-    <motion.div className="max-w-[760px]" initial="hidden" animate="show" variants={staggerContainer(0.06)}>
+    <motion.div initial="hidden" animate="show" variants={staggerContainer(0.06)}>
       <motion.div variants={fadeUpItem}>
         <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
       </motion.div>
 
+      <div className="grid items-start gap-5 xl:grid-cols-2">
       <motion.div variants={staggerContainer(0.06)} className="flex flex-col gap-5">
         <motion.div id="spark-account" variants={fadeUpItem} className="scroll-mt-6">
         <Card className="p-5">
@@ -149,7 +150,12 @@ export function SettingsPage({
               <p className="m-0 text-[13px] text-muted-foreground">
                 {t('settings.nameHint')}
               </p>
-              <Button variant="brand" type="submit" disabled={!dirty}>
+              <Button
+                variant="brand"
+                type="submit"
+                disabled={!dirty}
+                className="border border-input disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
+              >
                 {t('settings.saveChanges')}
               </Button>
             </div>
@@ -161,6 +167,33 @@ export function SettingsPage({
           <PasswordCard changePassword={changePassword} toast={toast} />
         </motion.div>
 
+        <motion.div variants={fadeUpItem}>
+        <Card className="p-5">
+          <div className="mb-3">
+            <h2 className="m-0 text-base font-semibold tracking-tight text-foreground">
+              {t('settings.dataTitle')}
+            </h2>
+            <p className="m-0 mt-1 text-sm text-secondary-foreground">
+              {t('settings.dataDesc')}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+            <p className="m-0 text-[13px] text-muted-foreground">
+              {t('settings.currentLogin', { name: user.name, email: user.email })}
+            </p>
+            <Button
+              variant="secondary"
+              iconLeft={<LogOut aria-hidden="true" />}
+              onClick={logout}
+            >
+              {t('settings.logout')}
+            </Button>
+          </div>
+        </Card>
+        </motion.div>
+      </motion.div>
+
+      <motion.div variants={staggerContainer(0.06)} className="flex flex-col gap-5">
         <motion.div variants={fadeUpItem}>
         <Card className="p-5">
           <div className="mb-2">
@@ -246,34 +279,10 @@ export function SettingsPage({
         </motion.div>
 
         <motion.div variants={fadeUpItem}>
-        <Card className="p-5">
-          <div className="mb-3">
-            <h2 className="m-0 text-base font-semibold tracking-tight text-foreground">
-              {t('settings.dataTitle')}
-            </h2>
-            <p className="m-0 mt-1 text-sm text-secondary-foreground">
-              {t('settings.dataDesc')}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-            <p className="m-0 text-[13px] text-muted-foreground">
-              {t('settings.currentLogin', { name: user.name, email: user.email })}
-            </p>
-            <Button
-              variant="secondary"
-              iconLeft={<LogOut aria-hidden="true" />}
-              onClick={logout}
-            >
-              {t('settings.logout')}
-            </Button>
-          </div>
-        </Card>
-        </motion.div>
-
-        <motion.div variants={fadeUpItem}>
           <DeleteAccountCard deleteAccount={deleteAccount} />
         </motion.div>
       </motion.div>
+      </div>
 
     </motion.div>
   )
@@ -330,10 +339,9 @@ function PasswordCard({
           {t('settings.securityDesc')}
         </p>
       </div>
-      <form onSubmit={handleSubmit} noValidate>
-        <div className="grid gap-4 sm:grid-cols-2">
+      <form onSubmit={handleSubmit} noValidate className="max-w-md">
+        <div className="grid gap-4">
           <TextField
-            containerClassName="sm:col-span-2"
             label={t('settings.currentPassword')}
             type="password"
             value={current}
@@ -377,7 +385,12 @@ function PasswordCard({
           </p>
         )}
         <div className="mt-4 flex justify-end">
-          <Button variant="brand" type="submit" disabled={saving}>
+          <Button
+            variant="brand"
+            type="submit"
+            disabled={saving}
+            className="border border-input disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
+          >
             {t('settings.changePassword')}
           </Button>
         </div>
@@ -505,7 +518,7 @@ function AppearancePicker({
       <div
         role="radiogroup"
         aria-label={t('settings.appearance')}
-        className="mt-3.5 grid max-w-lg grid-cols-3 gap-3 sm:ml-11"
+        className="mt-3.5 grid grid-cols-3 gap-3 sm:ml-11"
       >
         {options.map(({ id, label, icon: Icon }) => {
           const selected = theme === id

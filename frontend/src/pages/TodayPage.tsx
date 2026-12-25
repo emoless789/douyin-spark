@@ -10,23 +10,27 @@ import {
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { motion } from 'motion/react'
-import type { AppState, ToastFn } from '../lib/types'
+import type { AppState, SparkMessage, ToastFn } from '../lib/types'
 import {
   buildTodayQueue,
+  buildUpcomingQueue,
   dayLabel,
   formatChineseDate,
   formatRelativeTime,
   isSameDay,
+  messagePreview,
   pad2,
   shortCountdown,
   upcomingSlots,
 } from '../lib/format'
 import { useNow } from '../lib/hooks'
 import { useI18n } from '../lib/i18n'
+import { resolveSparkStatus, sparkFlameColor, sparkStatusMeta } from '../lib/sparkStatus'
 import { buttonStyles } from '../lib/styles'
 import { cn } from '../lib/utils'
 import { fadeUpItem, listItem, staggerContainer } from '../lib/motion'
 import { AnimatedNumber } from '../components/AnimatedNumber'
+import { MessagePreview } from '../components/MessagePreview'
 import {
   Avatar,
   Badge,
@@ -56,17 +60,18 @@ export function TodayPage({
   const user = state.user!
 
   const enabled = schedules.filter((schedule) => schedule.enabled)
-  const queue = buildTodayQueue(schedules, sparks, history, now)
+  const queue = buildUpcomingQueue(schedules, sparks, history, now)
+  const todayQueue = buildTodayQueue(schedules, sparks, history, now)
   const upcoming = upcomingSlots(schedules, sparks, now, history)
   const next = upcoming[0] ?? null
-  const pendingCount = queue.filter((item) => item.status === 'pending').length
-  const failedCount = queue.filter((item) => item.status === 'failed').length
+  const pendingCount = todayQueue.filter((item) => item.status === 'pending').length
+  const failedCount = todayQueue.filter((item) => item.status === 'failed').length
   const unresolvedFailures = history.filter((item) => item.status === 'failed').length
   const sortedSparks = [...sparks].sort((a, b) => b.streak - a.streak)
   const sparkById = new Map(sparks.map((spark) => [spark.id, spark]))
   const recentHistory = [...history].sort((a, b) => b.sentAt - a.sentAt).slice(0, 4)
   const dateLabel = formatChineseDate(new Date(now), locale)
-  const allDoneToday = queue.length > 0 && pendingCount === 0 && failedCount === 0
+  const allDoneToday = todayQueue.length > 0 && pendingCount === 0 && failedCount === 0
   const statusLine =
     failedCount > 0 && state.prefs.notifyFailure
       ? t('today.statusFailed', { count: failedCount })
@@ -78,9 +83,11 @@ export function TodayPage({
             ? t('today.statusNoEnabled')
             : t('today.statusNormal')
 
-  const handleSendNow = async (scheduleId: string, sparkName: string, message: string) => {
+  const handleSendNow = async (scheduleId: string, sparkName: string, message: SparkMessage) => {
     if (await sendNow(scheduleId)) {
-      toast(t('today.toastEarly'), { description: t('today.toastEarlyDesc', { name: sparkName, message }) })
+      toast(t('today.toastEarly'), {
+        description: t('today.toastEarlyDesc', { name: sparkName, message: messagePreview(message) }),
+      })
     }
   }
 
@@ -228,7 +235,9 @@ export function TodayPage({
                   </p>
                 </div>
 
-                <p className="m-0 mt-2 truncate text-sm text-foreground">“{next.message}”</p>
+                <p className="m-0 mt-2 truncate text-sm text-foreground">
+                  <MessagePreview message={next.message} />
+                </p>
 
                 <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] text-muted-foreground">
                   <span className="inline-flex items-center gap-1.5">
@@ -332,23 +341,35 @@ export function TodayPage({
                   variants={listItem}
                   className="flex items-center gap-3 px-5 py-3.5 transition-colors duration-150 hover:bg-muted/40"
                 >
-                  <span className="w-11 shrink-0 tabular-nums text-sm font-medium text-foreground">
-                    {pad2(item.at.getHours())}:{pad2(item.at.getMinutes())}
-                  </span>
+                  <div className="flex w-12 shrink-0 flex-col">
+                    <span className="tabular-nums text-sm font-medium text-foreground">
+                      {pad2(item.at.getHours())}:{pad2(item.at.getMinutes())}
+                    </span>
+                    {!isSameDay(item.at.getTime(), now) && (
+                      <span className="text-[11px] leading-4 text-muted-foreground">
+                        {dayLabel(item.at.getTime(), now, locale)}
+                      </span>
+                    )}
+                  </div>
                   <Avatar name={item.spark.name} tone={item.spark.tone} size={36} src={item.spark.avatar} />
                   <div className="min-w-0 flex-1">
                     <p className="m-0 truncate text-sm font-medium text-foreground">{item.spark.name}</p>
                     <p className="m-0 mt-0.5 truncate text-[13px] text-secondary-foreground">
-                      “{item.message}”
+                      <MessagePreview message={item.message} />
                     </p>
                   </div>
 
-                  {item.status === 'pending' && (
-                    <ButtonSend
-                      sparkName={item.spark.name}
-                      onClick={() => handleSendNow(item.schedule.id, item.spark.name, item.message)}
-                    />
-                  )}
+                  {item.status === 'pending' &&
+                    (isSameDay(item.at.getTime(), now) ? (
+                      <ButtonSend
+                        sparkName={item.spark.name}
+                        onClick={() => handleSendNow(item.schedule.id, item.spark.name, item.message)}
+                      />
+                    ) : (
+                      <Badge tone="neutral" className="shrink-0">
+                        {t('today.queued')}
+                      </Badge>
+                    ))}
                   {item.status === 'sent' && (
                     <Badge tone="success" className="shrink-0 [&_svg]:size-3.5">
                       <CircleCheck aria-hidden="true" />
@@ -394,7 +415,10 @@ export function TodayPage({
               variants={staggerContainer(0.05, 0.1)}
               className="m-0 mt-3 list-none divide-y divide-border p-0"
             >
-              {sortedSparks.map((spark) => (
+              {sortedSparks.map((spark) => {
+                const sparkStatus = resolveSparkStatus(spark, now)
+                const meta = sparkStatusMeta(sparkStatus, spark.sparkStatusText, t)
+                return (
                 <motion.li
                   key={spark.id}
                   variants={listItem}
@@ -403,14 +427,20 @@ export function TodayPage({
                   <Avatar name={spark.name} tone={spark.tone} size={32} src={spark.avatar} />
                   <div className="min-w-0 flex-1">
                     <p className="m-0 truncate text-[13px] font-medium text-foreground">{spark.name}</p>
+                    <div className="mt-0.5">
+                      <Badge tone={meta.tone} dot={meta.dot}>
+                        {meta.label}
+                      </Badge>
+                    </div>
                   </div>
                   <span className="inline-flex shrink-0 items-baseline gap-1 text-[13px] font-medium text-foreground">
-                    <SparkGlyph className="size-3.5 translate-y-0.5 text-ember" />
+                    <SparkGlyph className={cn('size-3.5 translate-y-0.5', sparkFlameColor(sparkStatus))} />
                     <span className="tabular-nums">{spark.streak}</span>
                     <span className="text-[12px] font-normal text-muted-foreground">{t('today.daysUnit')}</span>
                   </span>
                 </motion.li>
-              ))}
+                )
+              })}
             </motion.ul>
           </Card>
 
@@ -454,7 +484,7 @@ export function TodayPage({
                             : t('today.failedTo', { name: spark?.name ?? t('common.friend') })}
                         </p>
                         <p className="m-0 mt-0.5 truncate text-[13px] text-secondary-foreground">
-                          “{item.message}”
+                          <MessagePreview message={item.message} />
                         </p>
                         <p className="m-0 mt-1 text-[12px] leading-4 text-muted-foreground">
                           {formatRelativeTime(item.sentAt, now, locale)}

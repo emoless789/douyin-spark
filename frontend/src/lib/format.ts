@@ -1,4 +1,4 @@
-import type { Delivery, Schedule, Spark } from './types'
+import type { Delivery, Schedule, Spark, SparkMessage, StickerMessage } from './types'
 import { translate } from './i18n'
 import type { Locale, TranslationKey } from './i18n'
 
@@ -170,7 +170,7 @@ export interface UpcomingSlot {
   schedule: Schedule
   spark: Spark
   at: Date
-  message: string
+  message: SparkMessage
 }
 
 function endOfToday(now: number): number {
@@ -224,7 +224,31 @@ export function dayLabel(timestamp: number, now: number, locale: Locale = 'zh'):
   return formatChineseDate(date, locale)
 }
 
-export function messageAt(schedule: Schedule, index = schedule.nextIndex): string {
+export function isStickerMessage(message: SparkMessage): message is StickerMessage {
+  return typeof message === 'object' && message !== null && message.kind === 'sticker'
+}
+
+/** One-line text form of a message (used in toasts, admin tables and stats keys). */
+export function messagePreview(message: SparkMessage): string {
+  if (isStickerMessage(message)) {
+    return message.name ? `[表情] ${message.name}` : '[表情]'
+  }
+  return message
+}
+
+export function isMessageEmpty(message: SparkMessage): boolean {
+  return isStickerMessage(message)
+    ? !message.stickerId || !message.url
+    : message.trim().length === 0
+}
+
+export function messageKey(message: SparkMessage): string {
+  return isStickerMessage(message)
+    ? `sticker:${message.stickerId}:${message.url}`
+    : `text:${message}`
+}
+
+export function messageAt(schedule: Schedule, index = schedule.nextIndex): SparkMessage {
   if (schedule.messages.length === 0) return ''
   return schedule.messages[((index % schedule.messages.length) + schedule.messages.length) % schedule.messages.length]
 }
@@ -284,7 +308,7 @@ export interface QueueItem {
   schedule: Schedule
   spark: Spark
   at: Date
-  message: string
+  message: SparkMessage
   status: 'sent' | 'failed' | 'pending'
   delivery?: Delivery
 }
@@ -335,12 +359,46 @@ export function buildTodayQueue(
   return items.sort((a, b) => a.at.getTime() - b.at.getTime())
 }
 
+/** Rolling window used by the overview queue. */
+export const UPCOMING_QUEUE_WINDOW_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Next 24 hours: the next send of every enabled plan whose occurrence falls
+ * inside the rolling window (which may span today and tomorrow).
+ */
+export function buildUpcomingQueue(
+  schedules: Schedule[],
+  sparks: Spark[],
+  history: Delivery[],
+  now: number,
+  windowMs = UPCOMING_QUEUE_WINDOW_MS,
+): QueueItem[] {
+  const sparkById = new Map(sparks.map((spark) => [spark.id, spark]))
+  const until = now + windowMs
+  const items: QueueItem[] = []
+  for (const schedule of schedules) {
+    if (!schedule.enabled) continue
+    const spark = sparkById.get(schedule.sparkId)
+    if (!spark) continue
+    const at = nextSendForSchedule(schedule, history, now)
+    if (!at || at.getTime() <= now || at.getTime() > until) continue
+    items.push({
+      schedule,
+      spark,
+      at,
+      message: messageAt(schedule),
+      status: 'pending',
+    })
+  }
+  return items.sort((a, b) => a.at.getTime() - b.at.getTime())
+}
+
 export function deliveryStats(history: Delivery[]) {
   const sent = history.filter((item) => item.status === 'sent').length
   const failed = history.filter((item) => item.status === 'failed').length
   const total = sent + failed
   const rate = total === 0 ? 100 : Math.round((sent / total) * 100)
-  const distinctMessages = new Set(history.map((item) => item.message)).size
+  const distinctMessages = new Set(history.map((item) => messageKey(item.message))).size
   return { sent, failed, total, rate, distinctMessages }
 }
 

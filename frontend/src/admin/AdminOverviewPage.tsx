@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
+import { motion } from 'motion/react'
 import { Card } from '../components/ui'
 import { useI18n } from '../lib/i18n'
+import { EASE_OUT, listItem, staggerContainer } from '../lib/motion'
 import { adminApi, fmtRate } from '../lib/adminApi'
 import type { AdminOverview, DailyPoint, DailyStats } from '../lib/adminApi'
 import { errorMessage, isUnauthorized } from '../lib/api'
@@ -43,8 +45,13 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
 
   const u = overview.users
   return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-wrap items-end justify-between gap-2">
+    <motion.div
+      className="flex flex-col gap-6"
+      initial="hidden"
+      animate="show"
+      variants={staggerContainer(0.07)}
+    >
+      <motion.div variants={listItem} className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <h1 className="m-0 text-xl font-semibold tracking-tight">{t('admin.overview.title')}</h1>
           <p className="mt-1 text-[13px] text-muted-foreground">{overview.note}</p>
@@ -52,14 +59,14 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
         <button
           type="button"
           onClick={() => setVersion((v) => v + 1)}
-          className="h-8 cursor-pointer rounded-lg border border-border bg-card px-3 text-[13px] text-foreground hover:bg-accent"
+          className="h-8 cursor-pointer rounded-lg border border-border bg-card px-3 text-[13px] text-foreground transition-colors hover:bg-accent"
         >
           {t('admin.refresh')}
         </button>
-      </div>
+      </motion.div>
       <ErrorLine message={error} />
 
-      <section>
+      <motion.section variants={listItem}>
         <SectionTitle aside={t('admin.overview.tzAside', { offset: formatOffset(overview.timezoneOffsetMinutes) })}>
           {t('admin.overview.sendsSection')}
         </SectionTitle>
@@ -89,9 +96,9 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
             hint={t('admin.overview.rateHint', { rate: fmtRate(overview.last30Days.successRate) })}
           />
         </div>
-      </section>
+      </motion.section>
 
-      <section>
+      <motion.section variants={listItem}>
         <SectionTitle>{t('admin.overview.accountsSection')}</SectionTitle>
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <StatTile
@@ -123,9 +130,9 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
             hint={t('admin.overview.enabledCount', { count: overview.schedules.enabled })}
           />
         </div>
-      </section>
+      </motion.section>
 
-      <section>
+      <motion.section variants={listItem}>
         <SectionTitle aside={t('admin.overview.dailyAside')}>{t('admin.overview.dailySection')}</SectionTitle>
         <Card className="p-4">
           <DayBars series={daily.series} />
@@ -134,15 +141,15 @@ export function AdminOverviewPage({ onAuthLost }: { onAuthLost: () => void }) {
             <Legend className="bg-destructive/70" label={t('admin.overview.legendFailed')} />
           </div>
         </Card>
-      </section>
+      </motion.section>
 
-      <section>
+      <motion.section variants={listItem}>
         <SectionTitle aside={t('admin.overview.last30Aside')}>{t('admin.overview.registrationsSection')}</SectionTitle>
         <Card className="p-4">
           <RegistrationBars series={daily.series} />
         </Card>
-      </section>
-    </div>
+      </motion.section>
+    </motion.div>
   )
 }
 
@@ -173,7 +180,7 @@ function DayBars({ series }: { series: DailyPoint[] }) {
   return (
     <div>
       <div className="flex h-44 items-end gap-[3px]" role="img" aria-label={t('admin.overview.sendsChart')}>
-        {series.map((point) => {
+        {series.map((point, index) => {
           const total = point.sends
           const sentH = (point.sent / max) * 100
           const failedH = (point.failed / max) * 100
@@ -189,10 +196,16 @@ function DayBars({ series }: { series: DailyPoint[] }) {
                 rate: fmtRate(point.successRate),
               })}
             >
-              <div className="flex flex-col justify-end overflow-hidden rounded-t-sm" style={{ height: `${Math.max(total ? 3 : 0, sentH + failedH)}%` }}>
+              <motion.div
+                className="flex flex-col justify-end overflow-hidden rounded-t-sm"
+                style={{ height: `${Math.max(total ? 3 : 0, sentH + failedH)}%`, transformOrigin: 'bottom' }}
+                initial={{ scaleY: 0 }}
+                animate={{ scaleY: 1 }}
+                transition={{ duration: 0.5, ease: EASE_OUT, delay: index * 0.012 }}
+              >
                 {point.failed > 0 && <div className="bg-destructive/70" style={{ height: `${failedH > 0 ? (failedH / Math.max(sentH + failedH, 1)) * 100 : 0}%` }} />}
                 {point.sent > 0 && <div className="flex-1 bg-primary" />}
-              </div>
+              </motion.div>
             </div>
           )
         })}
@@ -213,15 +226,21 @@ function RegistrationBars({ series }: { series: DailyPoint[] }) {
   return (
     <div>
       <div className="flex h-28 items-end gap-[3px]" role="img" aria-label={t('admin.overview.registrationsChart')}>
-        {series.map((point) => (
+        {series.map((point, index) => (
           <div
             key={point.date}
             className="flex h-full flex-1 flex-col justify-end"
             title={t('admin.overview.dayTipRegistrations', { date: point.date, count: point.registrations })}
           >
-            <div
+            <motion.div
               className="rounded-t-sm bg-foreground/60"
-              style={{ height: `${point.registrations ? Math.max(4, (point.registrations / max) * 100) : 0}%` }}
+              style={{
+                height: `${point.registrations ? Math.max(4, (point.registrations / max) * 100) : 0}%`,
+                transformOrigin: 'bottom',
+              }}
+              initial={{ scaleY: 0 }}
+              animate={{ scaleY: 1 }}
+              transition={{ duration: 0.5, ease: EASE_OUT, delay: index * 0.012 }}
             />
           </div>
         ))}

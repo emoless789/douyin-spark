@@ -2,7 +2,7 @@
 //! Slots missed while the server was down or while disconnected are never sent
 //! retroactively.
 
-use crate::domain::models::{Delivery, Spark, message_at};
+use crate::domain::models::{Delivery, Spark, SparkMessage, message_at};
 use crate::app::state::AppState;
 use crate::domain::time_util::{is_same_local_day, slots_in_window};
 use crate::common::util::now_ms;
@@ -35,7 +35,7 @@ pub async fn run_loop(state: AppState) {
 struct Due {
     schedule_id: String,
     spark_id: String,
-    message: String,
+    message: SparkMessage,
     slot: i64,
     spark: Spark,
 }
@@ -164,6 +164,9 @@ async fn sync_friends_if_due(state: &AppState, user_id: &str, now: i64) {
                     continue;
                 };
                 spark.streak = i64::from(chat.streak_days);
+                spark.spark_status = Some(chat.spark_status);
+                spark.spark_status_text = chat.spark_status_text.clone();
+                spark.spark_status_until = chat.spark_status_until;
                 if let Some(avatar) = &chat.avatar {
                     spark.avatar = Some(avatar.clone());
                 }

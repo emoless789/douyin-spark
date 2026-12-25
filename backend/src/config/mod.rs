@@ -52,6 +52,9 @@ pub struct DouyinSection {
     pub web_base: Option<String>,
     /// Douyin IM API origin (`imapi.douyin.com`); point it at a mock for tests.
     pub imapi_base: Option<String>,
+    /// Page access key for the pre-send consistency action report. Empty uses
+    /// the built-in key captured from the chat page (rotates with frontend releases).
+    pub im_report_access_key: Option<String>,
 }
 
 /// Settings of the signing sidecar. `url` is what the backend calls; the other
@@ -125,6 +128,8 @@ pub struct Config {
     pub douyin_web_base: String,
     /// Douyin IM API origin (`imapi.douyin.com`); overridable for tests.
     pub douyin_imapi_base: String,
+    /// Override for the action-report page access key; `None` uses the sidecar default.
+    pub douyin_im_report_access_key: Option<String>,
     pub cors_origins: Vec<String>,
     pub cookie_secure: bool,
     pub device_path: PathBuf,
@@ -212,6 +217,7 @@ impl Config {
             signer_token: trimmed(file.signer.token.as_deref()),
             douyin_web_base: base_url(file.douyin.web_base.as_deref(), "https://www.douyin.com"),
             douyin_imapi_base: base_url(file.douyin.imapi_base.as_deref(), "https://imapi.douyin.com"),
+            douyin_im_report_access_key: trimmed(file.douyin.im_report_access_key.as_deref()),
             cors_origins,
             cookie_secure: file.server.cookie_secure.unwrap_or(false),
             device_path: file
@@ -268,6 +274,9 @@ mod tests {
         assert_eq!(cfg.bind_addr, "127.0.0.1:8787");
         assert_eq!(cfg.signer_url, "http://127.0.0.1:8790");
         assert!(cfg.signer_token.is_none());
+        assert_eq!(cfg.douyin_web_base, "https://www.douyin.com");
+        assert_eq!(cfg.douyin_imapi_base, "https://imapi.douyin.com");
+        assert!(cfg.douyin_im_report_access_key.is_none());
         assert!(!cfg.cookie_secure);
         assert_eq!(cfg.scheduler_interval_secs, 15);
         assert_eq!(cfg.session_ttl_secs, 30 * 86_400);
@@ -278,7 +287,7 @@ mod tests {
         let file = parse(
             "server:\n  bind: \"0.0.0.0:9000\"\n  cors_origins: [\"https://a.example\"]\n  cookie_secure: true\n  session_ttl_days: 7\n\
              database:\n  url: \"postgres://x\"\n\
-             douyin:\n  web_base: \"https://web.example/\"\n  imapi_base: \"https://im.example\"\n\
+             douyin:\n  web_base: \"https://web.example/\"\n  imapi_base: \"https://im.example\"\n  im_report_access_key: \" page-key \"\n\
              signer:\n  url: \"http://sig:9999/\"\n  token: \" secret \"\n\
              scheduler:\n  enabled: false\n  interval_secs: 30\n\
              storage:\n  device_path: \"/var/spark/device.json\"\n",
@@ -290,6 +299,7 @@ mod tests {
         assert_eq!(cfg.session_ttl_secs, 7 * 86_400);
         assert_eq!(cfg.douyin_web_base, "https://web.example");
         assert_eq!(cfg.douyin_imapi_base, "https://im.example");
+        assert_eq!(cfg.douyin_im_report_access_key.as_deref(), Some("page-key"));
         assert_eq!(cfg.signer_url, "http://sig:9999");
         assert_eq!(cfg.signer_token.as_deref(), Some("secret"));
         assert!(!cfg.scheduler_enabled);

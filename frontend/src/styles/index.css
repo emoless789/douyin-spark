@@ -263,8 +263,8 @@
   }
 
   ::selection {
-    background-color: var(--foreground);
-    color: var(--background);
+    background-color: oklch(76.5% 0.177 163.223 / 0.3);
+    color: inherit;
   }
 
   * {

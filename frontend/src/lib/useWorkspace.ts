@@ -263,23 +263,28 @@ export function useWorkspace(
     [apply],
   )
 
-  const addSpark = useCallback(
-    (spark: Spark, schedule: Schedule) =>
+  const addSparks = useCallback(
+    (entries: Array<{ spark: Spark; schedule: Schedule }>) =>
       apply(() =>
-        api.addSpark({
-          name: spark.name,
-          douyinId: spark.douyinId,
-          tone: spark.tone,
-          time: schedule.time,
-          days: schedule.days,
-          messages: schedule.messages,
-          enabled: schedule.enabled,
-          conversationId: spark.conversationId,
-          conversationShortId: spark.conversationShortId,
-          conversationType: spark.conversationType,
-          streak: spark.streak,
-          avatar: spark.avatar,
-        }),
+        api.addSparks(
+          entries.map(({ spark, schedule }) => ({
+            name: spark.name,
+            douyinId: spark.douyinId,
+            tone: spark.tone,
+            time: schedule.time,
+            days: schedule.days,
+            messages: schedule.messages,
+            enabled: schedule.enabled,
+            conversationId: spark.conversationId,
+            conversationShortId: spark.conversationShortId,
+            conversationType: spark.conversationType,
+            streak: spark.streak,
+            sparkStatus: spark.sparkStatus,
+            sparkStatusText: spark.sparkStatusText,
+            sparkStatusUntil: spark.sparkStatusUntil,
+            avatar: spark.avatar,
+          })),
+        ),
       ),
     [apply],
   )
@@ -309,7 +314,7 @@ export function useWorkspace(
     retryDelivery,
     toggleSchedule,
     saveSchedule,
-    addSpark,
+    addSparks,
     updateUser,
     setPref,
   }

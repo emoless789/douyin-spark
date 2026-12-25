@@ -28,6 +28,7 @@ fn test_cfg() -> Config {
         signer_token: None,
         douyin_web_base: "https://www.douyin.com".to_string(),
         douyin_imapi_base: "https://imapi.douyin.com".to_string(),
+        douyin_im_report_access_key: None,
         cors_origins: vec![
             "http://localhost:5173".to_string(),
             "http://127.0.0.1:5173".to_string(),

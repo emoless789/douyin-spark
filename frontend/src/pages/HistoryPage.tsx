@@ -13,6 +13,7 @@ import { useNow } from '../lib/hooks'
 import { useI18n } from '../lib/i18n'
 import { EASE_OUT, fadeUpItem, listItem, staggerContainer } from '../lib/motion'
 import { AnimatedNumber } from '../components/AnimatedNumber'
+import { MessagePreview } from '../components/MessagePreview'
 import {
   Avatar,
   Badge,
@@ -231,6 +232,7 @@ export function HistoryPage({
                       name={spark?.name ?? t('history.avatarFallback')}
                       tone={spark?.tone ?? 'stone'}
                       size={28}
+                      src={spark?.avatar}
                     />
                     <span className="truncate text-sm font-medium text-foreground">
                       {spark?.name ?? t('common.friend')}
@@ -239,7 +241,7 @@ export function HistoryPage({
 
                   <div className="col-span-2 row-start-3 min-w-0 md:col-span-1 md:row-auto">
                     <p className="m-0 text-sm leading-5 text-secondary-foreground">
-                      “{item.message}”
+                      <MessagePreview message={item.message} />
                     </p>
                     {!sent && item.error && (
                       <p className="m-0 mt-0.5 text-[13px] leading-5 text-destructive">

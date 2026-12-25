@@ -109,6 +109,7 @@ pub fn now_local_naive(now_ms: i64) -> NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::models::SparkMessage;
 
     #[test]
     fn time_validation() {
@@ -138,7 +139,7 @@ mod tests {
             spark_id: "p".into(),
             time: "12:30".into(),
             days: vec![weekday],
-            messages: vec!["hi".into()],
+            messages: vec![SparkMessage::text("hi")],
             enabled: true,
             next_index: 0,
             created_at: 0,
@@ -173,7 +174,7 @@ mod tests {
             spark_id: "p".into(),
             time: "23:59".into(),
             days: vec![since_weekday],
-            messages: vec!["hi".into()],
+            messages: vec![SparkMessage::text("hi")],
             enabled: true,
             next_index: 0,
             created_at: 0,

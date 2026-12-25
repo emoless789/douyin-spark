@@ -124,7 +124,8 @@ export default function App() {
             state={state}
             toggleSchedule={workspace.toggleSchedule}
             saveSchedule={workspace.saveSchedule}
-            addSpark={workspace.addSpark}
+            addSparks={workspace.addSparks}
+            sendNow={workspace.sendNow}
             toast={toast}
           />
         )
@@ -135,7 +136,7 @@ export default function App() {
             state={state}
             toggleSchedule={workspace.toggleSchedule}
             saveSchedule={workspace.saveSchedule}
-            addSpark={workspace.addSpark}
+            addSparks={workspace.addSparks}
             toast={toast}
           />
         )

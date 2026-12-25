@@ -245,6 +245,12 @@ struct ImSendReply {
     cookies: std::collections::HashMap<String, String>,
 }
 
+#[derive(Deserialize)]
+struct ImReportReply {
+    url: String,
+    body: String,
+}
+
 impl Signer {
     async fn connect() -> Result<Self> {
         let base = douyin_fire_backend::config::load_file()?
@@ -366,6 +372,13 @@ impl Signer {
             payload["timestamp"] = json!(ts);
         }
         self.post_json("/im/send", &payload).await
+    }
+
+    /// Encrypted body and signed URL of the pre-send consistency action
+    /// report (`im/consistency/action/report`); the returned body must be
+    /// posted verbatim to the returned URL before `message/send`.
+    async fn im_report(&self, payload: &Value) -> Result<ImReportReply> {
+        self.post_json("/im/report", payload).await
     }
 }
 
@@ -1185,7 +1198,7 @@ async fn im_fetch_send_ticket(
     conversation_id: &str,
     conv_type: u64,
     short_id: u64,
-) -> Result<(String, i64)> {
+) -> Result<(String, i64, Option<u64>)> {
     let mut item = Vec::new();
     item.extend(pb_str(1, conversation_id));
     item.extend(pb_uint(2, short_id));
@@ -1221,6 +1234,8 @@ async fn im_fetch_send_ticket(
         .or_else(|| pb_get_uint(&top, 10))
         .ok_or_else(|| anyhow!("get_info_list response has no server timestamp"))? as i64;
     let clock_offset_ms = server_ms - recv_ms;
+    // The response envelope carries my_uid in field 13 (needed by the action report).
+    let my_uid = pb_get_uint(&top, 13).filter(|v| *v != 0);
     let rb = pb_parse(pb_get_bytes(&top, 6).ok_or_else(|| anyhow!("get_info_list response has no body"))?)
         .ok_or_else(|| anyhow!("bad get_info_list response body"))?;
     let list = pb_get_bytes(&rb, 610).ok_or_else(|| anyhow!("get_info_list response missing field 610"))?;
@@ -1239,9 +1254,117 @@ async fn im_fetch_send_ticket(
             .and_then(|b| std::str::from_utf8(b).ok())
             .filter(|t| !t.is_empty())
             .ok_or_else(|| anyhow!("conversation info has no ticket"))?;
-        return Ok((ticket.to_string(), clock_offset_ms));
+        return Ok((ticket.to_string(), clock_offset_ms, my_uid));
     }
     bail!("conversation {conversation_id} missing from get_info_list response")
+}
+
+/// Own uid fallback for a direct conversation id laid out as
+/// `0:1:<peer_uid>:<my_uid>`.
+fn uid_from_conversation_id(conversation_id: &str) -> Option<u64> {
+    match conversation_id.split(':').collect::<Vec<_>>().as_slice() {
+        ["0", "1", _, me] => me.parse::<u64>().ok().filter(|v| *v != 0),
+        _ => None,
+    }
+}
+
+/// Registers the outgoing message via the web app's consistency action report
+/// (`POST www.douyin.com/aweme/v1/im/consistency/action/report`) before
+/// `message/send`. Without it the message fails validation (8610). In dry-run
+/// mode the report request is built and printed but not posted.
+#[allow(clippy::too_many_arguments)]
+async fn im_send_action_report(
+    dy: &reqwest::Client,
+    signer: &Signer,
+    jar: &Jar,
+    device: &Device,
+    conversation_id: &str,
+    short_id: u64,
+    my_uid: u64,
+    cmid: &str,
+    content: &str,
+    message_type: u64,
+    action_time_ms: u64,
+) -> Result<()> {
+    let fp = jar_cookie(jar, "s_v_web_id")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| device.s_v_web_id.clone());
+    let raw_cookie = jar_cookie_header(jar, "https://www.douyin.com/");
+    let cookie = raw_cookie.as_deref().map(ordered_cookie_header);
+    let access_key = douyin_fire_backend::config::load_file()
+        .ok()
+        .and_then(|f| f.douyin.im_report_access_key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut payload = json!({
+        "base": NEXT,
+        "fp": fp,
+        "uid": my_uid.to_string(),
+        "conversation_id": conversation_id,
+        "conversation_short_id": short_id.to_string(),
+        "client_message_id": cmid,
+        "content": content,
+        "message_type": message_type,
+        "action_time_ms": action_time_ms,
+    });
+    if let Some(key) = access_key {
+        payload["access_key"] = Value::String(key);
+    }
+    if let Some(c) = cookie.as_deref() {
+        payload["cookie"] = Value::String(c.to_string());
+    }
+    let signed = signer.im_report(&payload).await.context("build action report request")?;
+    if probe_cfg().dump {
+        let _ = fs::write(".probe/last_report_url.txt", &signed.url);
+        let _ = fs::write(".probe/last_report_body.json", &signed.body);
+    }
+    if probe_cfg().dry_run {
+        println!("dry-run: action report url {}", signed.url);
+        println!("dry-run: action report body_len={}", signed.body.len());
+        return Ok(());
+    }
+    let ch_ua = sec_ch_ua(&signer.ua);
+    let mut req = dy
+        .post(&signed.url)
+        .header("accept", "*/*")
+        .header("accept-language", "zh-CN")
+        .header("content-type", "application/json")
+        .header("origin", "https://www.douyin.com")
+        .header("referer", "https://www.douyin.com/chat?isPopup=1")
+        .header("priority", "u=1, i")
+        .header("x-secsdk-csrf-token", "DOWNGRADE")
+        .header("sec-ch-ua", ch_ua.as_str())
+        .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-platform", "\"Windows\"")
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .header("sec-fetch-dest", "empty");
+    if let Some(c) = cookie.as_deref() {
+        req = req.header("cookie", c);
+    }
+    let resp = req
+        .body(signed.body)
+        .send()
+        .await
+        .context("request im consistency action report")?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    let preview: String = text.trim().chars().take(160).collect();
+    println!("action report: http {status} response={preview:?}");
+    if !status.is_success() {
+        bail!("action report rejected: http {status}");
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+        let code = v.get("status_code").and_then(Value::as_i64).unwrap_or(0);
+        if code != 0 {
+            let msg = v.get("status_msg").and_then(Value::as_str).unwrap_or("").trim();
+            bail!(
+                "action report rejected: {}",
+                if msg.is_empty() { format!("status_code={code}") } else { format!("{msg} (status_code={code})") }
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Send a fixed text to a conversation (P2P id like `0:1:<uid>:<uid>` or a group id).
@@ -1270,12 +1393,21 @@ async fn im_send(
         }
     }
     let (short_id, conv_type) = im_fetch_ticket(dy, ua, conversation_id).await?;
-    let (ticket, clock_offset_ms) =
+    let (ticket, clock_offset_ms, my_uid) =
         im_fetch_send_ticket(dy, ua, conversation_id, conv_type, short_id).await?;
     let calibrated_now_ms = || (now_millis() as i128 + clock_offset_ms as i128).max(0) as u64;
     println!(
         "conversation: type={conv_type} short_id={short_id} ticket_len={} clock_offset_ms={clock_offset_ms}",
         ticket.len()
+    );
+    let cmid = gen_uuid();
+    // Client timestamps must be server time (our local clock can be seconds
+    // ahead); the new SDK sends them in `im_client_send_msg_time` style ext
+    // fields instead of `s:stime`.
+    let send_ms = calibrated_now_ms();
+    let content = format!(
+        r#"{{"aweType":700,"type":0,"richTextInfos":[],"text":{}}}"#,
+        serde_json::to_string(text)?
     );
     // Fetch the identity token immediately before sending, as the browser does,
     // and with the same ticket-guard/dtrait session headers as the send.
@@ -1317,31 +1449,46 @@ async fn im_send(
             fs::write(".probe/last_prepared_identity.json", serde_json::to_vec(&doc)?)?;
             println!("prepared identity request written to .probe/last_prepared_identity.json");
             return Ok(());
-        } else if let Some(path) = probe_cfg().identity_token_file.clone().filter(|p| !p.trim().is_empty()) {
-            let v: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
-            let tok = v["identity_security_token"].as_str().unwrap_or_default().to_string();
-            let dev = v["device_id"].as_str().unwrap_or_default().to_string();
-            println!("identity token loaded from {path} (len {})", tok.len());
-            Some((tok, dev))
         } else {
-            fetch_identity_token(dy, signer, jar, Some(identity_ts_secs)).await?
+            // Browser order: consistency action report -> identity token -> send.
+            // The report registers this client_message_id first; without it
+            // message/send fails message validation (8610).
+            let action_uid = my_uid
+                .or_else(|| uid_from_conversation_id(conversation_id))
+                .ok_or_else(|| {
+                    anyhow!("get_info_list returned no my_uid; cannot build the action report")
+                })?;
+            im_send_action_report(
+                dy,
+                signer,
+                jar,
+                device,
+                conversation_id,
+                short_id,
+                action_uid,
+                &cmid,
+                &content,
+                7,
+                send_ms,
+            )
+            .await?;
+            if let Some(path) = probe_cfg().identity_token_file.clone().filter(|p| !p.trim().is_empty()) {
+                let v: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+                let tok = v["identity_security_token"].as_str().unwrap_or_default().to_string();
+                let dev = v["device_id"].as_str().unwrap_or_default().to_string();
+                println!("identity token loaded from {path} (len {})", tok.len());
+                Some((tok, dev))
+            } else {
+                fetch_identity_token(dy, signer, jar, Some(identity_ts_secs)).await?
+            }
         };
 
-    let cmid = gen_uuid();
-    // Client timestamps must be server time (our local clock can be seconds
-    // ahead); the new SDK sends them in `im_client_send_msg_time` style ext
-    // fields instead of `s:stime`.
-    let send_ms = calibrated_now_ms();
     let send_ts_secs = send_ms / 1000;
     let send_ms_str = send_ms.to_string();
     let sdk_ms_str = (send_ms + 44).to_string();
     // Captured from this account's web client. A random id is rejected by the
     // server; in production read it from the user's IM config instead.
     let bubble_id = 7668630276347528713u64;
-    let content = format!(
-        r#"{{"aweType":700,"type":0,"richTextInfos":[],"text":{}}}"#,
-        serde_json::to_string(text)?
-    );
     let mut send_body = Vec::new();
     send_body.extend(pb_str(1, conversation_id));
     send_body.extend(pb_uint(2, conv_type));

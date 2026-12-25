@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
+import { AnimatePresence, motion } from 'motion/react'
 import {
   ClipboardList,
   LayoutDashboard,
@@ -22,6 +23,7 @@ import type { TranslationKey } from '../lib/i18n'
 import type { ThemePreference } from '../lib/hooks'
 import { adminApi } from '../lib/adminApi'
 import { errorMessage, isUnauthorized } from '../lib/api'
+import { SPRING_POP, SPRING_SOFT, pageVariants } from '../lib/motion'
 import { AdminOverviewPage } from './AdminOverviewPage'
 import { AdminUsersPage } from './AdminUsersPage'
 import { AdminEmailPage } from './AdminEmailPage'
@@ -154,12 +156,20 @@ export function AdminApp({ themePreference, onSetTheme }: AdminAppProps) {
                   type="button"
                   onClick={() => navigate(path)}
                   aria-current={path === active ? 'page' : undefined}
-                  className={`flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-md px-2.5 text-left text-[13.5px] font-medium whitespace-nowrap transition-colors ${
+                  className={`relative isolate flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-md px-2.5 text-left text-[13.5px] font-medium whitespace-nowrap transition-colors duration-200 ease-out ${
                     path === active
-                      ? 'bg-accent text-foreground'
+                      ? 'text-foreground'
                       : 'text-muted-foreground hover:bg-accent hover:text-foreground'
                   }`}
                 >
+                  {path === active && (
+                    <motion.span
+                      layoutId="admin-nav-pill"
+                      className="absolute inset-0 -z-10 rounded-md bg-accent"
+                      transition={SPRING_SOFT}
+                      aria-hidden="true"
+                    />
+                  )}
                   <Icon aria-hidden="true" className="size-3.5 shrink-0" />
                   {t(labelKey)}
                 </button>
@@ -181,7 +191,13 @@ export function AdminApp({ themePreference, onSetTheme }: AdminAppProps) {
           </div>
         </div>
       </aside>
-      <main className="mx-auto w-full max-w-[2000px] min-w-0 flex-1 px-5 py-8 md:px-10">{page}</main>
+      <main className="mx-auto w-full max-w-[2000px] min-w-0 flex-1 px-5 py-8 md:px-10">
+        <AnimatePresence mode="wait" initial={false}>
+          <motion.div key={active} variants={pageVariants} initial="initial" animate="animate" exit="exit">
+            {page}
+          </motion.div>
+        </AnimatePresence>
+      </main>
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   )
@@ -277,7 +293,13 @@ function AdminLoginPage({
       <div className="fixed top-3 right-3 w-40">
         <AdminPrefs preference={themePreference} onSetTheme={onSetTheme} />
       </div>
-      <Card className="w-full max-w-[420px] gap-4 p-6 shadow-none">
+      <motion.div
+        className="w-full max-w-[420px]"
+        initial={{ opacity: 0, y: 16, scale: 0.96 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={SPRING_POP}
+      >
+      <Card className="w-full gap-4 p-6 shadow-none">
         <div className="flex flex-col items-start gap-2.5">
           <BrandMark size={22} />
           <h1 className="m-0 text-[15px] leading-tight font-semibold tracking-tight">{t('admin.login.title')}</h1>
@@ -313,6 +335,7 @@ function AdminLoginPage({
         </form>
         <p className="m-0 border-t border-border pt-3 text-[12px] leading-5 text-muted-foreground">{t('admin.login.hint')}</p>
       </Card>
+      </motion.div>
     </main>
   )
 }

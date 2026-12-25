@@ -1,7 +1,7 @@
 import axios, { AxiosError } from 'axios'
 import { getActiveLocale, translate } from './i18n'
 import type { TranslationKey } from './i18n'
-import type { AppState, DouyinAccount, User } from './types'
+import type { AppState, DouyinAccount, SparkMessage, SparkStatus, User } from './types'
 
 const configuredBase = (__API_BASE_URL__ ?? '').trim()
 const BASE_URL = (configuredBase || '/api').replace(/\/+$/, '') || '/api'
@@ -85,20 +85,44 @@ export interface AddSparkPayload {
   tone: string
   time: string
   days: number[]
-  messages: string[]
+  messages: SparkMessage[]
   enabled?: boolean
   conversationId?: string
   conversationShortId?: string
   conversationType?: number
   streak?: number
+  sparkStatus?: SparkStatus
+  sparkStatusText?: string
+  sparkStatusUntil?: number
   avatar?: string
 }
 
 export interface SaveSchedulePayload {
   time: string
   days: number[]
-  messages: string[]
+  messages: SparkMessage[]
   enabled: boolean
+}
+
+export interface DouyinSticker {
+  id: string
+  name: string
+  url: string
+  width: number
+  height: number
+  animated: boolean
+}
+
+export interface DouyinEmoji {
+  id: string
+  name: string
+  url: string
+}
+
+export interface DouyinStickersResponse {
+  stickers: DouyinSticker[]
+  emojis: DouyinEmoji[]
+  stickersError?: string
 }
 
 export interface DouyinChat {
@@ -116,10 +140,16 @@ export interface DouyinChat {
   lastMessageIndex?: string
   unreadCount: number
   inboxType?: number
-  /** 火花 streak in days from Douyin; 0 when there is none or it lapsed. */
+  /** Current 火花 days; 0 when there is none. During 重燃中 / 待重燃 this is the streak being recovered. */
   streakDays: number
-  /** Unix ms when the streak lapses unless both sides chat again. */
+  /** Unix ms when the live streak lapses unless both sides chat again. */
   streakExpiresAt?: number
+  /** 火花 lifecycle: `lit` (today lit), `unlit` (today not yet lit), `rekindling`, `pending` or `none`. */
+  sparkStatus: SparkStatus
+  /** Douyin's own status copy, e.g. `重燃中 1/3` or `2 天后消失`. */
+  sparkStatusText?: string
+  /** Unix ms when the current status window ends (typically next local midnight). */
+  sparkStatusUntil?: number
 }
 
 export interface DouyinChatsResponse {
@@ -174,6 +204,8 @@ export const api = {
     data<AppState>(http.patch('/workspace/prefs', payload)),
 
   addSpark: (payload: AddSparkPayload) => data<AppState>(http.post('/sparks', payload)),
+  addSparks: (sparks: AddSparkPayload[]) =>
+    data<AppState>(http.post('/sparks/batch', { sparks })),
   saveSchedule: (id: string, payload: SaveSchedulePayload) =>
     data<AppState>(http.put(`/schedules/${encodeURIComponent(id)}`, payload)),
   toggleSchedule: (id: string, enabled?: boolean) =>
@@ -195,6 +227,7 @@ export const api = {
 
   douyinChats: (limit = 100) =>
     data<DouyinChatsResponse>(http.get('/douyin/chats', { params: { limit } })),
+  douyinStickers: () => data<DouyinStickersResponse>(http.get('/douyin/stickers')),
   douyinMessages: (params: DouyinMessagesParams) =>
     data<DouyinMessagePage>(http.get('/douyin/chats/messages', { params })),
   markDouyinChatRead: (payload: {

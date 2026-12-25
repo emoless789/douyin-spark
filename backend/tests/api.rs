@@ -22,6 +22,7 @@ fn test_cfg() -> Config {
         signer_token: None,
         douyin_web_base: "https://www.douyin.com".to_string(),
         douyin_imapi_base: "https://imapi.douyin.com".to_string(),
+        douyin_im_report_access_key: None,
         cors_origins: vec![
             "http://localhost:5173".to_string(),
             "http://127.0.0.1:5173".to_string(),
@@ -631,14 +632,15 @@ async fn workspace_mutations_on_a_new_account() {
         .unwrap();
     assert_eq!(planned["nextIndex"].as_u64().unwrap(), next_before);
 
-    // A plan never sends twice on the same day.
-    let (status, _, body) = send(
+    // Manual sends may be repeated on the same day (the Sparks page "send now" button),
+    // so a second call records another delivery instead of conflicting.
+    let (status, _, ws) = send(
         &app,
         json_req("POST", send_path.as_str(), json!({}), Some(&cookie)),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(body["error"].as_str().unwrap().contains("今天"));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ws["history"].as_array().unwrap().len(), before + 2);
 
     // Retry the seeded failed delivery
     let failed_id = ws["history"]
@@ -952,6 +954,11 @@ struct MockLogs {
     im_cookies: Vec<String>,
     init_has_cursor: Vec<bool>,
     read_bodies: Vec<Vec<u8>>,
+    send_bodies: Vec<Vec<u8>>,
+    report_params: Vec<Value>,
+    report_bodies: Vec<String>,
+    report_headers: Vec<HeaderMap>,
+    events: Vec<String>,
 }
 
 type Logs = Arc<Mutex<MockLogs>>;
@@ -1052,6 +1059,120 @@ async fn mock_signer_health() -> Json<Value> {
 
 async fn mock_signer_ms_token() -> Json<Value> {
     Json(json!({ "ms_token": "ms-test-token" }))
+}
+
+fn mock_host(headers: &HeaderMap) -> String {
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1")
+        .to_string()
+}
+
+async fn mock_signer_identity_token(headers: HeaderMap) -> Json<Value> {
+    let host = mock_host(&headers);
+    Json(json!({
+        "url": format!("http://{host}/identity_token?aid=6383"),
+        "biz_trace_id": "trace-mock",
+        "headers": {}
+    }))
+}
+
+async fn mock_identity_token() -> Json<Value> {
+    Json(json!({
+        "data": {
+            "identity_security_token": "identity-token-mock",
+            "device_id": "device-mock"
+        }
+    }))
+}
+
+async fn mock_signer_ticket_guard() -> Json<Value> {
+    Json(json!({ "cookies": {} }))
+}
+
+async fn mock_signer_im_send(headers: HeaderMap) -> Json<Value> {
+    let host = mock_host(&headers);
+    Json(json!({
+        "url": format!("http://{host}/v1/message/send?signed=1"),
+        "headers": {},
+        "cookies": {}
+    }))
+}
+
+async fn mock_signer_im_report(
+    AxumState(logs): AxumState<Logs>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Json<Value> {
+    let host = mock_host(&headers);
+    logs.lock().unwrap().report_params.push(v.clone());
+    let cmid = v["client_message_id"].as_str().unwrap_or_default();
+    let body = json!({
+        "access_key": v["access_key"].as_str().unwrap_or("builtin"),
+        "payload": format!("payload-for-{cmid}"),
+    })
+    .to_string();
+    Json(json!({
+        "url": format!("http://{host}/aweme/v1/im/consistency/action/report?signed=1"),
+        "body": body,
+    }))
+}
+
+async fn mock_web_action_report(
+    AxumState(logs): AxumState<Logs>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Json<Value> {
+    {
+        let mut l = logs.lock().unwrap();
+        l.events.push("report".to_string());
+        l.report_bodies.push(String::from_utf8_lossy(&body).to_string());
+        l.report_headers.push(headers);
+    }
+    Json(json!({ "status_code": 0, "extra": {} }))
+}
+
+async fn mock_conversation_info_list() -> AxResponse {
+    let mut conv = Vec::new();
+    conv.extend(pb_str(1, "0:1:1000:2000"));
+    conv.extend(pb_uint(2, 9007199254740993));
+    conv.extend(pb_uint(3, 1));
+    conv.extend(pb_str(4, "ticket-mock"));
+    let list = pb_bytes(1, &conv);
+    let mut top = Vec::new();
+    top.extend(pb_str(4, "OK"));
+    top.extend(pb_uint(5, 0));
+    top.extend(pb_uint(11, now_ms() as u64));
+    top.extend(pb_bytes(6, &pb_bytes(610, &list)));
+    top.extend(pb_uint(13, 1000));
+    (
+        AxStatus::OK,
+        [(header::CONTENT_TYPE, "application/x-protobuf")],
+        top,
+    )
+        .into_response()
+}
+
+async fn mock_im_send(AxumState(logs): AxumState<Logs>, body: Bytes) -> AxResponse {
+    {
+        let mut l = logs.lock().unwrap();
+        l.events.push("send".to_string());
+        l.send_bodies.push(body.to_vec());
+    }
+    let inner = [pb_uint(3, 0), pb_uint(5, 0)].concat();
+    let rb = pb_bytes(100, &inner);
+    let mut top = Vec::new();
+    top.extend(pb_uint(1, 100));
+    top.extend(pb_uint(3, 0));
+    top.extend(pb_str(4, "OK"));
+    top.extend(pb_bytes(6, &rb));
+    (
+        AxStatus::OK,
+        [(header::CONTENT_TYPE, "application/x-protobuf")],
+        top,
+    )
+        .into_response()
 }
 
 async fn mock_signer_sign(
@@ -1217,6 +1338,72 @@ async fn mock_im_read(AxumState(logs): AxumState<Logs>, body: Bytes) -> AxRespon
     AxStatus::OK.into_response()
 }
 
+async fn mock_web_strategy_config(headers: HeaderMap) -> Json<Value> {
+    let has_session = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.contains("sessionid=sid-mock"));
+    Json(json!({
+        "status_code": if has_session { 0 } else { 8 },
+        "status_msg": if has_session { "" } else { "用户未登录" },
+        "decision_trees": {
+            "interactive_resources": {
+                "root": {
+                    "node_type": "hit_node",
+                    "node_attribute": "app_id",
+                    "node_value": "true",
+                    "config_name": "cfg-main"
+                },
+                "default_config_name": ""
+            }
+        },
+        "interactive_resource_config": {
+            "cfg-main": {
+                "interactive_resources": [
+                    {
+                        "display_name": "续火花",
+                        "static_url": "https://p11-sign.douyinpic.com/obj/im-resource/1687263281313-ts-abc?s=im_111",
+                        "animate_url": "https://p11-sign.douyinpic.com/obj/im-resource/1687263281313-ts-abc?s=im_111",
+                        "width": 100, "height": 100, "resource_type": 4
+                    },
+                    {
+                        "display_name": "比心",
+                        "static_url": "https://p3-aweme-im-img.byteimg.com/tos-cn-i-7lppr0tkux/bixin.webp~tplv-7lppr0tkux-image.image",
+                        "animate_url": "https://p3-aweme-im-img.byteimg.com/tos-cn-i-7lppr0tkux/bixin.webp~tplv-7lppr0tkux-image.image",
+                        "width": 200, "height": 200, "resource_type": 2
+                    }
+                ]
+            }
+        }
+    }))
+}
+
+async fn mock_web_emoji_list() -> Json<Value> {
+    Json(json!({
+        "status_code": 0,
+        "emoji_list": [
+            {
+                "origin_uri": "weixiao.png",
+                "display_name": "[微笑]",
+                "hide": 0,
+                "emoji_url": {
+                    "uri": "tos-cn-i-x/abc",
+                    "url_list": ["https://p3-pc-sign.douyinpic.com/obj/tos-cn-i-x/abc"]
+                }
+            },
+            {
+                "origin_uri": "bixin.png",
+                "display_name": "[比心]",
+                "hide": 0,
+                "emoji_url": {
+                    "uri": "tos-cn-i-x/bixin",
+                    "url_list": ["https://p3-pc-sign.douyinpic.com/obj/tos-cn-i-x/bixin"]
+                }
+            }
+        ]
+    }))
+}
+
 async fn spawn_douyin_mocks() -> (String, String, String, Logs) {
     let logs: Logs = Arc::new(Mutex::new(MockLogs::default()));
     let signer = spawn_router(
@@ -1224,12 +1411,28 @@ async fn spawn_douyin_mocks() -> (String, String, String, Logs) {
             .route("/healthz", ax_get(mock_signer_health))
             .route("/ms_token", ax_get(mock_signer_ms_token))
             .route("/sign", ax_post(mock_signer_sign))
+            .route("/passport/identity_token", ax_post(mock_signer_identity_token))
+            .route("/identity_token", ax_get(mock_identity_token))
+            .route("/ticket_guard", ax_get(mock_signer_ticket_guard))
+            .route("/im/send", ax_post(mock_signer_im_send))
+            .route("/im/report", ax_post(mock_signer_im_report))
+            .route("/aweme/v1/im/consistency/action/report", ax_post(mock_web_action_report))
+            .route("/v1/message/send", ax_post(mock_im_send))
             .with_state(logs.clone()),
     )
     .await;
     let web = spawn_router(
         Router::new()
             .route("/aweme/v1/web/im/user/info/", ax_post(mock_web_user_info))
+            .route(
+                "/aweme/v1/web/im/strategy/config",
+                ax_get(mock_web_strategy_config),
+            )
+            .route("/aweme/v1/web/emoji/list/", ax_get(mock_web_emoji_list))
+            .route(
+                "/aweme/v1/im/consistency/action/report",
+                ax_post(mock_web_action_report),
+            )
             .with_state(logs.clone()),
     )
     .await;
@@ -1238,6 +1441,7 @@ async fn spawn_douyin_mocks() -> (String, String, String, Logs) {
             .route("/v1/message/get_message_by_init", ax_post(mock_im_init))
             .route("/v1/message/get_by_conversation", ax_post(mock_im_messages))
             .route("/v3/conversation/mark_read", ax_post(mock_im_read))
+            .route("/v2/conversation/get_info_list", ax_post(mock_conversation_info_list))
             .with_state(logs.clone()),
     )
     .await;
@@ -1294,6 +1498,187 @@ async fn connect_mock_real_user(
         .await
         .unwrap();
     (user_id, cookie)
+}
+
+#[tokio::test]
+async fn sticker_panel_lists_interactive_stickers_and_small_emojis() {
+    let (signer, web, imapi, _logs) = spawn_douyin_mocks().await;
+    let mut cfg = test_cfg();
+    cfg.signer_url = signer;
+    cfg.douyin_web_base = web;
+    cfg.douyin_imapi_base = imapi;
+    let db = Db::connect_isolated(&test_database_url()).await.unwrap();
+    let state = AppState::new(cfg, db);
+    let app = api::app(state.clone());
+    let (_user_id, cookie) = connect_mock_real_user(&state, &app).await;
+
+    let (status, _, body) = send(
+        &app,
+        get_req("/api/douyin/stickers", Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let stickers = body["stickers"].as_array().unwrap();
+    assert_eq!(stickers.len(), 2, "body={body}");
+    assert_eq!(stickers[0]["name"], "续火花");
+    assert_eq!(stickers[0]["animated"], true);
+    assert_eq!(stickers[0]["width"], 100);
+    assert_eq!(
+        stickers[0]["id"],
+        "obj/im-resource/1687263281313-ts-abc"
+    );
+    assert!(stickers[0]["url"]
+        .as_str()
+        .unwrap()
+        .contains("/obj/im-resource/1687263281313-ts-abc"));
+    assert_eq!(stickers[1]["name"], "比心");
+    assert!(stickers[1]["url"]
+        .as_str()
+        .unwrap()
+        .contains("p3-aweme-im-img.byteimg.com"));
+    let emojis = body["emojis"].as_array().unwrap();
+    assert_eq!(emojis.len(), 2);
+    assert_eq!(emojis[0]["id"], "weixiao");
+    assert_eq!(emojis[0]["name"], "[微笑]");
+    assert!(body.get("stickersError").is_none());
+
+    // Without a connected account the endpoint refuses to guess.
+    let (status, _, _) = send(&app, get_req("/api/douyin/stickers", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn send_now_sends_stickers_as_awe_507_messages() {
+    let (signer, web, imapi, logs) = spawn_douyin_mocks().await;
+    let mut cfg = test_cfg();
+    cfg.signer_url = signer;
+    cfg.douyin_web_base = web;
+    cfg.douyin_imapi_base = imapi;
+    let db = Db::connect_isolated(&test_database_url()).await.unwrap();
+    let state = AppState::new(cfg, db);
+    let app = api::app(state.clone());
+    let (_user_id, cookie) = connect_mock_real_user(&state, &app).await;
+
+    let sticker_url = "https://p11-sign.douyinpic.com/obj/im-resource/1687263281313-ts-abc?s=im_111";
+    let sticker = json!({
+        "kind": "sticker",
+        "stickerId": "obj/im-resource/1687263281313-ts-abc",
+        "name": "续火花",
+        "url": sticker_url
+    });
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks",
+            json!({
+                "name": "表情好友",
+                "douyinId": "2000",
+                "tone": "moss",
+                "time": "09:15",
+                "days": [0, 1, 2, 3, 4, 5, 6],
+                "messages": [sticker],
+                "enabled": true,
+                "conversationId": "0:1:1000:2000",
+                "conversationShortId": "9007199254740993",
+                "conversationType": 1
+            }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    let schedule_id = ws["schedules"][0]["id"].as_str().unwrap().to_string();
+
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            &format!("/api/schedules/{schedule_id}/send"),
+            json!({}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    assert_eq!(ws["history"][0]["status"], "sent");
+    assert_eq!(ws["history"][0]["message"], sticker);
+
+    let bodies = logs.lock().unwrap().send_bodies.clone();
+    assert_eq!(bodies.len(), 1, "one message/send request expected");
+    let top = pb_parse(&bodies[0]).expect("send envelope protobuf");
+    let request_body = top
+        .iter()
+        .find_map(|(field, value)| match (field, value) {
+            (8, PbVal::Bytes(bytes)) => Some(*bytes),
+            _ => None,
+        })
+        .expect("request body field 8");
+    let rb = pb_parse(request_body).expect("request body");
+    let send_body = rb
+        .iter()
+        .find_map(|(field, value)| match (field, value) {
+            (100, PbVal::Bytes(bytes)) => Some(*bytes),
+            _ => None,
+        })
+        .expect("send body field 100");
+    let fields = pb_parse(send_body).expect("send body protobuf");
+    let message_type = fields.iter().find_map(|(field, value)| match (field, value) {
+        (6, PbVal::Varint(n)) => Some(*n),
+        _ => None,
+    });
+    assert_eq!(message_type, Some(5), "sticker message type must be 5");
+    let content_bytes = fields
+        .iter()
+        .find_map(|(field, value)| match (field, value) {
+            (4, PbVal::Bytes(bytes)) => Some(*bytes),
+            _ => None,
+        })
+        .expect("content field 4");
+    let content: Value = serde_json::from_slice(content_bytes).expect("content JSON");
+    assert_eq!(content["aweType"], 507);
+    assert_eq!(content["image_type"], "gif");
+    assert_eq!(content["display_name"], "续火花");
+    assert_eq!(content["width"], 100);
+    assert_eq!(content["height"], 100);
+    assert_eq!(content["url"]["uri"], sticker_url);
+    assert_eq!(content["url"]["url_list"][0], sticker_url);
+
+    // The pre-send consistency action report must be filed before
+    // message/send with the same client_message_id, content and message type.
+    let cmid = fields
+        .iter()
+        .find_map(|(field, value)| match (field, value) {
+            (8, PbVal::Bytes(bytes)) => Some(String::from_utf8_lossy(bytes).to_string()),
+            _ => None,
+        })
+        .expect("client_message_id field 8");
+    let content_text = String::from_utf8_lossy(content_bytes).to_string();
+    let snapshot = logs.lock().unwrap();
+    assert_eq!(
+        snapshot.events,
+        vec!["report".to_string(), "send".to_string()],
+        "action report must precede message/send"
+    );
+    let report = &snapshot.report_params[0];
+    assert_eq!(report["fp"], "verify_mock");
+    assert_eq!(report["uid"], "1000");
+    assert_eq!(report["conversation_id"], "0:1:1000:2000");
+    assert_eq!(report["conversation_short_id"], "9007199254740993");
+    assert_eq!(report["client_message_id"], cmid.as_str());
+    assert_eq!(report["content"], content_text.as_str());
+    assert_eq!(report["message_type"], 5);
+    assert!(report["action_time_ms"].as_u64().unwrap() > 1_700_000_000_000);
+    assert!(report["base"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    let posted: Value = serde_json::from_str(&snapshot.report_bodies[0]).expect("report body JSON");
+    assert_eq!(posted["payload"], format!("payload-for-{cmid}"));
+    let headers = &snapshot.report_headers[0];
+    let header_str = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    assert_eq!(header_str("content-type"), Some("application/json"));
+    assert_eq!(header_str("origin"), Some("https://www.douyin.com"));
+    assert_eq!(header_str("referer"), Some("https://www.douyin.com/chat?isPopup=1"));
+    assert_eq!(header_str("x-secsdk-csrf-token"), Some("DOWNGRADE"));
+    assert!(header_str("cookie").unwrap_or("").contains("verify_mock"));
 }
 
 #[tokio::test]
@@ -1508,7 +1893,11 @@ async fn add_spark_persists_and_deduplicates_bound_conversation() {
         "enabled": true,
         "conversationId": "0:1:1000:2000",
         "conversationShortId": "9007199254740993",
-        "conversationType": 1
+        "conversationType": 1,
+        "streak": 47,
+        "sparkStatus": "rekindling",
+        "sparkStatusText": "重燃中 1/3",
+        "sparkStatusUntil": 1_800_000_000_000_i64
     });
     let (status, _, ws) = send(
         &app,
@@ -1524,6 +1913,10 @@ async fn add_spark_persists_and_deduplicates_bound_conversation() {
         .expect("bound spark");
     assert_eq!(spark["conversationShortId"], "9007199254740993");
     assert_eq!(spark["conversationType"], 1);
+    assert_eq!(spark["streak"], 47);
+    assert_eq!(spark["sparkStatus"], "rekindling");
+    assert_eq!(spark["sparkStatusText"], "重燃中 1/3");
+    assert_eq!(spark["sparkStatusUntil"], 1_800_000_000_000_i64);
 
     // Same conversation id under a different name is still a duplicate.
     let mut duplicate = payload;
@@ -1559,6 +1952,141 @@ async fn add_spark_persists_and_deduplicates_bound_conversation() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn add_sparks_batch_creates_every_friend_atomically() {
+    let (state, app) = test_state().await;
+    let cookie = register_connected_user(&state, &app, "批量守护").await;
+    let entry = |name: &str, uid: &str, conversation: &str| {
+        json!({
+            "name": name,
+            "douyinId": uid,
+            "tone": "moss",
+            "time": "21:30",
+            "days": [0, 1, 2, 3, 4, 5, 6],
+            "messages": ["晚点聊"],
+            "enabled": true,
+            "conversationId": conversation,
+            "conversationType": 1
+        })
+    };
+
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks/batch",
+            json!({ "sparks": [entry("好友甲", "1001", "0:1:1000:1001"), entry("好友乙", "1002", "0:1:1000:1002")] }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    assert_eq!(ws["sparks"].as_array().unwrap().len(), 2);
+    assert_eq!(ws["schedules"].as_array().unwrap().len(), 2);
+    for spark in ws["sparks"].as_array().unwrap() {
+        assert!(
+            ws["schedules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["sparkId"] == spark["id"]),
+            "every spark gets a schedule"
+        );
+    }
+
+    // Duplicate inside the same batch fails the whole batch, adding nothing new.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks/batch",
+            json!({ "sparks": [entry("好友丙", "1003", "0:1:1000:1003"), entry("好友丙二号", "1004", "0:1:1000:1003")] }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, _, ws) = send(&app, json_req("GET", "/api/workspace", json!(null), Some(&cookie))).await;
+    assert_eq!(ws["sparks"].as_array().unwrap().len(), 2);
+
+    // Empty batch is rejected.
+    let (status, _, _) = send(
+        &app,
+        json_req("POST", "/api/sparks/batch", json!({ "sparks": [] }), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn stickers_persist_in_schedules_and_bad_links_are_rejected() {
+    let (state, app) = test_state().await;
+    let cookie = register_connected_user(&state, &app, "表情测试").await;
+    let sticker = json!({
+        "kind": "sticker",
+        "stickerId": "9001",
+        "name": "续火花",
+        "url": "https://p11-sign.douyinpic.com/obj/im-resource/1687263281313-ts-abc?s=im_111"
+    });
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks",
+            json!({
+                "name": "表情好友",
+                "douyinId": "3000",
+                "tone": "moss",
+                "time": "09:15",
+                "days": [1],
+                "messages": ["文字", sticker],
+                "enabled": true
+            }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    assert_eq!(ws["schedules"][0]["messages"], json!(["文字", sticker]));
+    let schedule_id = ws["schedules"][0]["id"].as_str().unwrap().to_string();
+
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "PUT",
+            &format!("/api/schedules/{schedule_id}"),
+            json!({"time": "10:00", "days": [2], "messages": [sticker], "enabled": true}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    assert_eq!(ws["schedules"][0]["messages"], json!([sticker]));
+
+    let (status, _, body) = send(
+        &app,
+        json_req(
+            "PUT",
+            &format!("/api/schedules/{schedule_id}"),
+            json!({
+                "time": "10:00",
+                "days": [2],
+                "messages": [{
+                    "kind": "sticker",
+                    "stickerId": "1",
+                    "name": "坏链接",
+                    "url": "https://evil.example/obj/im-resource/x"
+                }],
+                "enabled": true
+            }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(body["error"].as_str().unwrap().contains("表情链接无效"));
 }
 
 #[tokio::test]

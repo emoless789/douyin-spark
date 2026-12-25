@@ -32,6 +32,10 @@ douyin:
   web_base: "https://www.douyin.com"
   # 抖音 IM 接口源站（https://imapi.douyin.com）。测试可指向本地 mock
   imapi_base: "https://imapi.douyin.com"
+  # 发送前一致性上报（consistency action report）的页面 access_key。留空使用内置值
+  # （从抖音聊天页抓到的 VZcz8scZJMw3EQmQ5vvVoxPXiodEysQx）。抖音前端改版后如发送
+  # 报 action report 被拒或 check_code=8610，需要换成聊天页 action manager 里的新值
+  im_report_access_key: ""
 
 signer:
   # 后端访问签名服务的地址（http://127.0.0.1:8790）
