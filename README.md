@@ -11,7 +11,7 @@
 需要 Node.js 20+。首次使用先执行 `npm install`（依赖 `yaml` 解析配置）。
 
 ```powershell
-node src/server.js
+node src/http/server.js
 # [signer] listening on http://127.0.0.1:8790 bdms=1.0.1.19-fix.01
 ```
 
@@ -106,11 +106,37 @@ node scripts/live-check.js  # 走真实抖音接口验一次（只创建匿名�
 
 `timestamp`（可选，Unix 秒）是 ticket-guard `bd-ticket-guard-client-data` 里的签名时间；调用方有服务端校时结果时应传入。若 `cookie` 里带 `bd_ticket_guard_server_data`，ECDH 的对端必须是浏览器缓存的服务端证书公钥（`server_cert_pem`，CN=ecies-server），而不是 `server_data.client_cert`（那是客户端自己的公钥）。缺少 `server_cert_pem` 时接口会直接返回 500，避免带错签名把会话打挂。
 
-响应：`{ "url": "https://imapi.douyin.com/v1/message/send?...&a_bogus=..." }`。
+响应：`{ "url": "https://imapi.douyin.com/v1/message/send?..." }`。
+
+### `POST /im/report`
+
+发送前一致性上报（`POST https://www.douyin.com/aweme/v1/im/consistency/action/report`）：把本次消息的 `client_msg_id`、内容 MD5、会话与消息类型加密后登记到服务端，必须在 `message/send` 之前提交且两边的 `client_message_id` 与内容完全一致（缺少这一步时发送会返回 `send_status=3 / raw_check_code=2 / status_code=8610`）。本接口生成加密后的 body 并签名 report URL，后端把返回的 body 原样 POST 到返回的 url。
+
+请求体（`uid`、`conversation_short_id` 用字符串，避免 u64 在 JS 中丢精度；`content` 是 `message/send` 字段 4 的原始 content 字符串）：
+
+```json
+{
+  "base": "https://www.douyin.com",
+  "fp": "verify_...",
+  "uid": "2511699079608468",
+  "conversation_id": "0:1:53127236531:2511699079608468",
+  "conversation_short_id": "7531349477538447872",
+  "client_message_id": "<uuid>",
+  "content": "{\"aweType\":700,...}",
+  "message_type": 7,
+  "access_key": "可选，覆盖默认页面 key",
+  "action_time_ms": 1797265970833,
+  "cookie": "ttwid=..."
+}
+```
+
+加密：明文是单元素 JSON 数组 `[{"action_time":<ms>,"action_type":"send_message","action_params":{"conv_id":...,"conv_short_id":...,"client_msg_id":...,"content_md5":"<md5 hex>","msg_type":...}}]`；密钥为 `md5(access_key + "#" + uid)` 的 32 个 ASCII 十六进制字符，AES-256-GCM、12 字节随机 IV、无 AAD，`payload = base64(iv || ciphertext || tag)`；body 为 `{"access_key":"...","payload":"..."}`。默认 `access_key` 抓自聊天页（`VZcz8scZJMw3EQmQ5vvVoxPXiodEysQx`），前端改版后可用 `douyin.im_report_access_key` 覆盖。
+
+响应：`{ "url": "https://www.douyin.com/aweme/v1/im/consistency/action/report?...&a_bogus=...", "body": "<加密后的 JSON body>" }`。
 
 ### `POST /sign`
 
-通用 `a_bogus` 签名：给任意 `https://*.douyin.com/...` 请求追加 `a_bogus`。路径需落在 `src/signer.js` 的 `SIGN_PATHS` 里，否则返回 500。
+通用 `a_bogus` 签名：给任意 `https://*.douyin.com/...` 请求追加 `a_bogus`。路径需落在 `src/emulation/signer.js` 的 `SIGN_PATHS` 里，否则返回 500。
 
 ```json
 {
@@ -130,16 +156,23 @@ node scripts/live-check.js  # 走真实抖音接口验一次（只创建匿名�
 
 ```
 vendor/bdms-1.0.1.19-fix.01.js   官方 bdms，未修改，来源和校验值见 vendor/README.md
-src/shim.js                      browser 全局垫片（navigator/document/screen/XHR 等）并加载 bdms
-src/signer.js                    bdms.init + sign()：驱动假 XHR 拿到带 a_bogus 的 URL；imapi /v1/message/* 改走纯 JS a_bogus
-src/abogus.js                    纯 JS a_bogus（bdms 1.0.1.19 载荷布局），固定为有头聊天页抓到的 pageId/环境字段，供私信发送接口使用
-src/douyin.js                    passport 参数（passport_encrypt / sign / qs / sdk info /
+src/config.js                    读取 backend/config.yml 的 signer 段（HTTP 层与算法层共用）
+src/http/                         HTTP 层：只做监听、鉴权、JSON 读写、参数校验和路由
+  server.js                      node:http 服务，/healthz 与各 POST 接口
+src/emulation/                   模拟算法层：浏览器环境、签名算法与抖音协议参数
+  shim.js                        browser 全局垫片（navigator/document/screen/XHR 等）并加载 bdms
+  signer.js                      bdms.init + sign()：驱动假 XHR 拿到带 a_bogus 的 URL；imapi /v1/message/* 改走纯 JS a_bogus
+  abogus.js                      纯 JS a_bogus（bdms 1.0.1.19 载荷布局），固定为有头聊天页抓到的 pageId/环境字段，供私信发送接口使用
+  dtrait.js                      设备特征 blob
+  ticket_guard.js                bd-ticket-guard 头与 cookie 签名
+  douyin.js                      passport 参数（passport_encrypt / sign / qs / sdk info /
                                  s_v_web_id / msToken）与各协议请求构造
-src/server.js                    node:http 服务，/healthz 与各 POST 接口
 scripts/live-check.js            通过本服务真实请求 get_qrcode + check_qrconnect
 test/sign.test.js                node:test 单元测试（bdms 签名）
 test/douyin.test.js              node:test 单元测试（参数生成与请求构造）
 ```
+
+依赖方向只有一条：`http/server.js` → `emulation/*` → `config.js`，算法层不依赖 HTTP 层。
 
 ## 已验证的事实（2026-12-23）
 
@@ -152,6 +185,6 @@ test/douyin.test.js              node:test 单元测试（参数生成与请求�
 
 ## 注意
 
-- `bdms` 会探测 `global`/`process`/`Error.stack`，垫片在加载后隐藏了这些 Node 全局并伪造了 stack；因此 `src/signer.js`、`src/server.js` 都在加载垫片前先保存了 `process` 引用，后续代码不要直接用全局 `process`。
+- `bdms` 会探测 `global`/`process`/`Error.stack`，垫片在加载后隐藏了这些 Node 全局并伪造了 stack；因此 `src/emulation/signer.js`、`src/http/server.js` 都在加载垫片前先保存了 `process` 引用，后续代码不要直接用全局 `process`。
 - `vendor/` 里的脚本版权归字节跳动所有，仅用于本项目的协议签名，不要再分发。
 - 只给本机 Rust 服务调用，默认绑定 `127.0.0.1`。

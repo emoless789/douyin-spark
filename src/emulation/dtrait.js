@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const { CHROME_UA, SCREEN } = require('./shim');
 
 // Guard material path from `signer.guard_key_file` in backend/config.yml.
-const GUARD_ENV_FILE = require('./config').signer.guardKeyFile;
+const GUARD_ENV_FILE = require('../config').signer.guardKeyFile;
 
 const STR_TAGS = {};
 for (let n = 1; n <= 34; n++) STR_TAGS[n] = n <= 33 ? 31 + n : 71;

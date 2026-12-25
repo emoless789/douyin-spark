@@ -8,7 +8,7 @@ const path = require('node:path');
 const { CHROME_UA, SCREEN, loadBdms } = require('./shim');
 const { PureABogusSigner } = require('./abogus');
 
-const VENDOR_FILE = path.join(__dirname, '..', 'vendor', 'bdms-1.0.1.19-fix.01.js');
+const VENDOR_FILE = path.join(__dirname, '..', '..', 'vendor', 'bdms-1.0.1.19-fix.01.js');
 
 // URL path prefixes that bdms should sign. It matches against the pathname.
 const SIGN_PATHS = [

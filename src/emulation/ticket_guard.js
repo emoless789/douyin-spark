@@ -29,7 +29,7 @@ const { buildSessionDtraitHeader } = require('./dtrait');
 // Used when the session was established by a real browser (its
 // bd_ticket_guard server_data is bound to that browser's key and server cert).
 let GUARD_CONFIG = {};
-const GUARD_KEY_FILE = require('./config').signer.guardKeyFile;
+const GUARD_KEY_FILE = require('../config').signer.guardKeyFile;
 if (GUARD_KEY_FILE) {
   try { GUARD_CONFIG = JSON.parse(fs.readFileSync(GUARD_KEY_FILE, 'utf8')); }
   catch (err) { console.error('[signer] failed to read signer.guard_key_file:', err.message); }

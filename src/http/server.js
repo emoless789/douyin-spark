@@ -7,9 +7,9 @@ const PROC = process;
 const fs = require('node:fs');
 const http = require('node:http');
 
-const { signer: settings } = require('./config');
-const { createSigner } = require('./signer');
-const { clientDataCookie } = require('./ticket_guard');
+const { signer: settings } = require('../config');
+const { createSigner } = require('../emulation/signer');
+const { clientDataCookie } = require('../emulation/ticket_guard');
 const {
   genSWebId,
   getSessionMsToken,
@@ -17,7 +17,8 @@ const {
   buildIdentityToken,
   buildPasswordLogin,
   buildImSend,
-} = require('./douyin');
+  buildImReport,
+} = require('../emulation/douyin');
 
 const HOST = settings.host;
 const PORT = settings.port;
@@ -212,6 +213,58 @@ async function route(req, res) {
     requireString(cookie, 'cookie', { optional: true });
     requireTimestamp(timestamp);
     sendJson(res, 200, buildImSend({ fp, body_b64, cookie, timestamp }, signer));
+    return;
+  }
+
+  if (url.pathname === '/im/report') {
+    const {
+      base,
+      fp,
+      uid,
+      conversation_id,
+      conversation_short_id,
+      client_message_id,
+      content,
+      message_type,
+      access_key,
+      action_time_ms,
+      cookie,
+    } = payload;
+    requireString(base, 'base', { optional: true });
+    requireString(fp, 'fp');
+    requireString(uid, 'uid');
+    requireString(conversation_id, 'conversation_id');
+    requireString(conversation_short_id, 'conversation_short_id');
+    requireString(client_message_id, 'client_message_id');
+    requireString(content, 'content');
+    requireString(access_key, 'access_key', { optional: true });
+    requireString(cookie, 'cookie', { optional: true });
+    if (!Number.isInteger(message_type) || message_type <= 0) {
+      throw new HttpError(400, 'message_type must be a positive integer');
+    }
+    if (action_time_ms != null && (!Number.isInteger(action_time_ms) || action_time_ms <= 0)) {
+      throw new HttpError(400, 'action_time_ms must be a positive integer');
+    }
+    sendJson(
+      res,
+      200,
+      buildImReport(
+        {
+          base,
+          fp,
+          uid,
+          conversation_id,
+          conversation_short_id,
+          client_message_id,
+          content,
+          message_type,
+          access_key,
+          action_time_ms,
+          cookie,
+        },
+        signer,
+      ),
+    );
     return;
   }
 

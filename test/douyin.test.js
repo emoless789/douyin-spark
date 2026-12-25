@@ -12,8 +12,10 @@ const {
   buildCheckQrconnect,
   buildIdentityToken,
   buildImSend,
-} = require('../src/douyin');
-const { createSigner } = require('../src/signer');
+  buildImReport,
+  buildImReportBody,
+} = require('../src/emulation/douyin');
+const { createSigner } = require('../src/emulation/signer');
 
 const signer = createSigner();
 
@@ -149,8 +151,80 @@ test('buildImSend signs the protobuf body and includes fp/verifyFp/msToken', () 
   assert.ok(u.searchParams.get('a_bogus').length > 100);
 });
 
+test('buildImReport encrypts the send_message action and signs the report URL', () => {
+  const uid = '2511699079608468';
+  const content = JSON.stringify({ aweType: 700, type: 0, richTextInfos: [], text: '你好' });
+  const req = buildImReport(
+    {
+      fp: 'verify_x',
+      uid,
+      conversation_id: '0:1:53127236531:2511699079608468',
+      conversation_short_id: '7531349477538447872',
+      client_message_id: '11111111-2222-4333-8444-555555555555',
+      content,
+      message_type: 7,
+      action_time_ms: 1797265970833,
+      cookie: 'sessionid=1',
+    },
+    signer,
+  );
+  assert.ok(req.url.startsWith('https://www.douyin.com/aweme/v1/im/consistency/action/report?'));
+  const u = new URL(req.url);
+  assert.deepEqual([...u.searchParams.keys()], ['verifyFp', 'fp', 'a_bogus']);
+  assert.equal(u.searchParams.get('verifyFp'), 'verify_x');
+  assert.equal(u.searchParams.get('fp'), 'verify_x');
+  assert.ok(u.searchParams.get('a_bogus').length > 100);
+
+  const parsed = JSON.parse(req.body);
+  assert.deepEqual(Object.keys(parsed), ['access_key', 'payload']);
+  const raw = Buffer.from(parsed.payload, 'base64');
+  const key = Buffer.from(
+    crypto.createHash('md5').update(`${parsed.access_key}#${uid}`, 'utf8').digest('hex'),
+    'ascii',
+  );
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
+  decipher.setAuthTag(raw.subarray(raw.length - 16));
+  const plain = Buffer.concat([
+    decipher.update(raw.subarray(12, raw.length - 16)),
+    decipher.final(),
+  ]).toString('utf8');
+  assert.deepEqual(JSON.parse(plain), [
+    {
+      action_time: 1797265970833,
+      action_type: 'send_message',
+      action_params: {
+        conv_id: '0:1:53127236531:2511699079608468',
+        conv_short_id: '7531349477538447872',
+        client_msg_id: '11111111-2222-4333-8444-555555555555',
+        content_md5: crypto.createHash('md5').update(content, 'utf8').digest('hex'),
+        msg_type: 7,
+      },
+    },
+  ]);
+});
+
+test('buildImReportBody uses the default access key and a fresh 12-byte IV per call', () => {
+  const input = {
+    uid: '42',
+    conversation_id: '0:1:1:42',
+    conversation_short_id: '99',
+    client_message_id: 'cid',
+    content: '{"text":"hi"}',
+    message_type: 5,
+    action_time_ms: 1000,
+  };
+  const a = JSON.parse(buildImReportBody(input));
+  const b = JSON.parse(buildImReportBody(input));
+  assert.ok(a.access_key.length > 0);
+  assert.equal(a.access_key, b.access_key);
+  const rawA = Buffer.from(a.payload, 'base64');
+  const rawB = Buffer.from(b.payload, 'base64');
+  assert.ok(rawA.length > 12 + 16);
+  assert.notDeepEqual(rawA.subarray(0, 12), rawB.subarray(0, 12));
+});
+
 test('buildPasswordLogin encrypts account/password and signs query+body', () => {
-  const { buildPasswordLogin, passportEncrypt } = require('../src/douyin');
+  const { buildPasswordLogin, passportEncrypt } = require('../src/emulation/douyin');
   const signer = { sign: ({ url, body }) => ({ url: `${url}&a_bogus=fake`, body }) };
   const out = buildPasswordLogin({ account: '13800000000', password: 'secret', fp: 'verify_test' }, signer);
   const u = new URL(out.url);

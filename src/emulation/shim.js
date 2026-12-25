@@ -8,8 +8,8 @@ const vm = require('node:vm');
 
 // Must match the User-Agent that the Rust client sends on signed requests:
 // bdms hashes navigator.userAgent into the signature. Set via `signer.ua` in
-// backend/config.yml (see config.js).
-const CHROME_UA = require('./config').signer.ua;
+// backend/config.yml (see ../config.js).
+const CHROME_UA = require('../config').signer.ua;
 
 const SCREEN = { width: 1440, height: 900 };
 const OUTER = { width: 1440, height: 990 };

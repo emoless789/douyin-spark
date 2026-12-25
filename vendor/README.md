@@ -11,7 +11,7 @@ Vendored, **unmodified** copy of the official ByteDance web risk-control SDK
 
 This is a minified, obfuscated client script owned by ByteDance; it is not
 covered by this repository's license. It is loaded into Node as-is with a
-small browser shim (`src/shim.js`) and driven through a fake
+small browser shim (`src/emulation/shim.js`) and driven through a fake
 `XMLHttpRequest`.
 
 When the site ships a new version, download the new `bdms.js` from the CDN,

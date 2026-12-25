@@ -3,8 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { buildBlob, buildSessionDtraitHeader } = require('../src/dtrait');
-const { REE_PUBLIC_KEY, PRIVATE_KEY_HEX, clientDataCookie, buildSendGuardHeaders } = require('../src/ticket_guard');
+const { buildBlob, buildSessionDtraitHeader } = require('../src/emulation/dtrait');
+const { REE_PUBLIC_KEY, PRIVATE_KEY_HEX, clientDataCookie, buildSendGuardHeaders } = require('../src/emulation/ticket_guard');
 
 // Stand-in for the server certificate public key (CN=ecies-server) the browser
 // caches in localStorage and uses as the ECDH peer.

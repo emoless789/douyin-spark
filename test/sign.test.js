@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createSigner } = require('../src/signer');
+const { createSigner } = require('../src/emulation/signer');
 
 const signer = createSigner();
 const BASE = 'https://www.douyin.com/passport/web/check_qrconnect/?passport_jssdk_version=3.4.9&aid=6383&next=https%3A%2F%2Fwww.douyin.com';

@@ -15,6 +15,10 @@ const SDK_SIGN_LIMIT = 10;
 const SKIP_SIGN_KEYS = new Set(['sign', 'qs', 'msToken', 'a_bogus']);
 const NEXT = 'https://www.douyin.com';
 const IMAPI = 'https://imapi.douyin.com';
+// Page `accessKey` baked into the chat page's action manager. Douyin rotates
+// it with frontend releases; override it via `douyin.im_report_access_key`.
+const IM_REPORT_ACCESS_KEY = 'VZcz8scZJMw3EQmQ5vvVoxPXiodEysQx';
+const IM_REPORT_PATH = '/aweme/v1/im/consistency/action/report';
 const BASE36_DIGITS = '0123456789abcdefghijklmnopqrstuvwxyz';
 const MS_TOKEN_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const S_WEB_ID_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
@@ -331,6 +335,110 @@ function buildPasswordLogin({ account, password, fp, cookie }, signer) {
   };
 }
 
+/**
+ * Encrypted body of the pre-send consistency action report. The browser
+ * registers each outgoing message's client_message_id here before
+ * `message/send`; without it the send fails message validation (8610).
+ *
+ * Plaintext: JSON array with one `send_message` action carrying conv_id,
+ * conv_short_id, client_msg_id, content_md5 (over the exact content string
+ * sent in message/send field 4) and msg_type. Key is the 32 ASCII hex chars
+ * of md5(`${access_key}#${uid}`); AES-256-GCM with a random 12-byte IV and no
+ * AAD; payload = base64(iv || ciphertext || tag).
+ */
+function buildImReportBody({
+  uid,
+  conversation_id,
+  conversation_short_id,
+  client_message_id,
+  content,
+  message_type,
+  access_key,
+  action_time_ms,
+}) {
+  const key = access_key || IM_REPORT_ACCESS_KEY;
+  const contentText = typeof content === 'string' ? content : JSON.stringify(content);
+  const action = {
+    action_time: action_time_ms == null ? Date.now() : Number(action_time_ms),
+    action_type: 'send_message',
+    action_params: {
+      conv_id: String(conversation_id),
+      conv_short_id: String(conversation_short_id),
+      client_msg_id: String(client_message_id),
+      content_md5: crypto.createHash('md5').update(contentText, 'utf8').digest('hex'),
+      msg_type: Number(message_type),
+    },
+  };
+  const plaintext = Buffer.from(JSON.stringify([action]), 'utf8');
+  const encryptionKey = Buffer.from(
+    crypto.createHash('md5').update(`${key}#${uid}`, 'utf8').digest('hex'),
+    'ascii',
+  );
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    access_key: key,
+    payload: Buffer.concat([iv, ciphertext, tag]).toString('base64'),
+  });
+}
+
+/**
+ * Signed consistency action report request (POST JSON to www.douyin.com).
+ * Must be sent before `message/send` with the same client_message_id and
+ * content; returns the signed URL and the exact JSON body to post.
+ *
+ * @returns {{url: string, body: string}}
+ */
+function buildImReport({
+  base,
+  fp,
+  uid,
+  conversation_id,
+  conversation_short_id,
+  client_message_id,
+  content,
+  message_type,
+  access_key,
+  action_time_ms,
+  cookie,
+}, signer) {
+  let origin = NEXT;
+  if (base) {
+    const parsed = new URL(base);
+    if (
+      parsed.protocol !== 'https:' ||
+      !(parsed.hostname === 'douyin.com' || parsed.hostname.endsWith('.douyin.com'))
+    ) {
+      throw new Error('base must be an https URL on a douyin.com host');
+    }
+    origin = parsed.origin;
+  }
+  const body = buildImReportBody({
+    uid,
+    conversation_id,
+    conversation_short_id,
+    client_message_id,
+    content,
+    message_type,
+    access_key,
+    action_time_ms,
+  });
+  const unsigned = `${origin}${IM_REPORT_PATH}?${form([
+    ['verifyFp', fp],
+    ['fp', fp],
+  ])}`;
+  const signed = signer.sign({
+    url: unsigned,
+    method: 'POST',
+    body,
+    headers: { 'Content-Type': 'application/json' },
+    cookie: cookie || '',
+  });
+  return { url: signed.url, body };
+}
+
 module.exports = {
   SDK_APP_KEY,
   SDK_SIGN_LIMIT,
@@ -344,4 +452,6 @@ module.exports = {
   buildIdentityToken,
   buildPasswordLogin,
   buildImSend,
+  buildImReport,
+  buildImReportBody,
 };
