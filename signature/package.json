@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "Sidecar signer for douyin-fire: generates Douyin web a_bogus signatures over HTTP",
-  "main": "src/http/server.js",
+  "main": "src/main.js",
   "scripts": {
-    "start": "node src/http/server.js",
+    "start": "node src/main.js",
     "test": "node --test --test-force-exit",
     "live-check": "node scripts/live-check.js"
   },

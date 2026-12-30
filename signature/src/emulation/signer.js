@@ -36,6 +36,19 @@ function extractABogus(url) {
   return m ? decodeURIComponent(m[1]) : null;
 }
 
+// IM write endpoints are validated much more strictly by Douyin Argus.
+// bdms in the Node shim emits environment-dependent header fields that
+// fail there, so sign these with the pure implementation pinned to the
+// values captured from the real headed chat page.
+function usesPureABogus(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === 'imapi.douyin.com' && parsed.pathname.startsWith('/v1/message/');
+  } catch {
+    return false;
+  }
+}
+
 function createSigner({ vendorFile = VENDOR_FILE } = {}) {
   const source = fs.readFileSync(vendorFile, 'utf8');
   const version = parseVersion(source);
@@ -69,17 +82,8 @@ function createSigner({ vendorFile = VENDOR_FILE } = {}) {
   function sign({ url, method = 'GET', body = null, body_b64 = null, headers = {}, cookie = '' }) {
     if (typeof url !== 'string' || !url) throw new TypeError('url must be a non-empty string');
     if (body != null && body_b64 != null) throw new TypeError('pass either body or body_b64, not both');
-    // IM write endpoints are validated much more strictly by Douyin Argus.
-    // bdms in the Node shim emits environment-dependent header fields that
-    // fail there, so sign these with the pure implementation pinned to the
-    // values captured from the real headed chat page.
-    let parsed = null;
-    try {
-      parsed = new URL(url);
-    } catch {
-      parsed = null;
-    }
-    if (parsed && parsed.hostname === 'imapi.douyin.com' && parsed.pathname.startsWith('/v1/message/')) {
+    if (usesPureABogus(url)) {
+      const parsed = new URL(url);
       const pure = new PureABogusSigner({ fixed: false, ua: CHROME_UA });
       const aBogus = pure.signQuery(parsed.search.replace(/^\?/, ''), '', 'www.douyin.com');
       const sep = url.includes('?') ? '&' : '?';
@@ -110,6 +114,9 @@ function createSigner({ vendorFile = VENDOR_FILE } = {}) {
 
   return {
     sign,
+    // Which a_bogus implementation `sign` uses for a URL: "pure" for IM
+    // write endpoints, "bdms" for everything else.
+    signMode: (url) => (usesPureABogus(url) ? 'pure' : 'bdms'),
     version,
     ua: CHROME_UA,
     screen: SCREEN,

@@ -10,6 +10,9 @@ const {
   genSWebId,
   genMsToken,
   buildCheckQrconnect,
+  buildCheckQrconnectReplay,
+  buildSmsLogin,
+  buildSmsLoginReplay,
   buildIdentityToken,
   buildImSend,
   buildImReport,
@@ -121,6 +124,66 @@ test('buildCheckQrconnect produces a signed browser-shaped request', () => {
   );
   assert.equal(u.searchParams.get('sign'), sign);
   assert.equal(u.searchParams.get('qs'), qs);
+});
+
+test('buildCheckQrconnectReplay keeps original signing and appends verification fields', () => {
+  const fp = genSWebId();
+  const original = buildCheckQrconnect({ fp, token: 'tok123' }, signer);
+  const req = buildCheckQrconnectReplay(
+    {
+      url: original.url,
+      body: original.body,
+      verify_way: 'qr_code_verify',
+      biz_params: { passport_mfa_retry_tag: '1' },
+    },
+    signer,
+  );
+  const u = new URL(req.url);
+  assert.equal(u.searchParams.get('isResend'), null);
+  const originalCompare = new URL(original.url);
+  const replayCompare = new URL(req.url);
+  originalCompare.searchParams.delete('a_bogus');
+  replayCompare.searchParams.delete('a_bogus');
+  assert.equal(replayCompare.toString(), originalCompare.toString());
+  assert.ok(u.searchParams.get('a_bogus').length > 100);
+  assert.equal(
+    req.body,
+    'need_logo=false&is_frontier=true&token=tok123&is_new_login=1&next=https%3A%2F%2Fwww.douyin.com&need_short_url=true&passport_mfa_retry_tag=1&std_verify_way=qr_code_verify',
+  );
+});
+
+test('buildSmsLoginReplay keeps original signing and appends verification fields', () => {
+  const original = buildSmsLogin(
+    { mobile: '13800000000', code: '653091', fp: 'verify_test', cookie: 'sessionid=1' },
+    signer,
+  );
+  const originalUrl = new URL(original.url);
+  originalUrl.searchParams.set('isResend', '1');
+  const req = buildSmsLoginReplay(
+    {
+      url: originalUrl.toString(),
+      body: original.body,
+      verify_way: 'mobile_sms_verify',
+      biz_params: { passport_mfa_retry_tag: '2' },
+      cookie: 'sessionid=1',
+    },
+    signer,
+  );
+  const u = new URL(req.url);
+  assert.equal(u.pathname, '/passport/web/sms_login/');
+  assert.equal(u.searchParams.get('isResend'), null);
+  const originalCompare = new URL(original.url);
+  const replayCompare = new URL(req.url);
+  originalCompare.searchParams.delete('a_bogus');
+  replayCompare.searchParams.delete('a_bogus');
+  assert.equal(replayCompare.toString(), originalCompare.toString());
+  assert.ok(u.searchParams.get('a_bogus').length > 100);
+  const body = new URLSearchParams(req.body);
+  assert.equal(body.get('mobile'), passportEncrypt('13800000000'));
+  assert.equal(body.get('code'), passportEncrypt('653091'));
+  assert.equal(body.get('passport_mfa_retry_tag'), '2');
+  assert.equal(body.get('std_verify_way'), 'mobile_sms_verify');
+  assert.ok(req.headers['bd-ticket-guard-ree-public-key']);
 });
 
 test('buildIdentityToken signs the GET query and returns the trace id', () => {
@@ -241,4 +304,55 @@ test('buildPasswordLogin encrypts account/password and signs query+body', () => 
   assert.equal(b.get('fixed_mix_mode'), '1');
   assert.ok(out.headers['bd-ticket-guard-ree-public-key']);
   assert.ok(out.headers['x-tt-session-dtrait']);
+});
+
+test('buildSendSmsCode mirrors the web login SDK sendCodeRequest', () => {
+  const { buildSendSmsCode, passportEncrypt } = require('../src/emulation/douyin');
+  const signer = { sign: ({ url, body }) => ({ url: `${url}&a_bogus=fake`, body }) };
+  const mobile = '13800000000';
+  const out = buildSendSmsCode({ mobile, fp: 'verify_test' }, signer);
+  const u = new URL(out.url);
+  assert.equal(u.pathname, '/passport/web/send_code/');
+  assert.equal(u.searchParams.get('fp'), 'verify_test');
+  assert.equal(u.searchParams.get('verifyFp'), 'verify_test');
+  assert.ok(out.headers['bd-ticket-guard-ree-public-key']);
+  assert.ok(out.headers['x-tt-session-dtrait']);
+  const b = new URLSearchParams(out.body);
+  assert.equal(b.get('is6Digits'), '1');
+  assert.equal(b.get('mix_mode'), '1');
+  assert.equal(b.get('fixed_mix_mode'), '1');
+  assert.equal(b.get('mobile'), passportEncrypt(mobile));
+  assert.equal(b.get('type'), passportEncrypt('24'));
+  assert.equal(b.has('verify_ticket'), false);
+  // sign/qs must cover the raw query values and the wire body.
+  const { sign, qs } = passportSign(
+    [...u.searchParams.entries()],
+    [...b.entries()],
+  );
+  assert.equal(u.searchParams.get('sign'), sign);
+  assert.equal(u.searchParams.get('qs'), qs);
+});
+
+test('buildSmsLogin mirrors the web login SDK smsLoginRequest', () => {
+  const { buildSmsLogin, passportEncrypt } = require('../src/emulation/douyin');
+  const signer = { sign: ({ url, body }) => ({ url: `${url}&a_bogus=fake`, body }) };
+  const mobile = '13800000000';
+  const code = '653091';
+  const out = buildSmsLogin({ mobile, code, fp: 'verify_test' }, signer);
+  const u = new URL(out.url);
+  assert.equal(u.pathname, '/passport/web/sms_login/');
+  assert.ok(out.headers['bd-ticket-guard-ree-public-key']);
+  const b = new URLSearchParams(out.body);
+  assert.equal(b.get('service'), 'https://www.douyin.com');
+  assert.equal(b.get('mix_mode'), '1');
+  assert.equal(b.get('fixed_mix_mode'), '1');
+  assert.equal(b.get('mobile'), passportEncrypt(mobile));
+  assert.equal(b.get('code'), passportEncrypt(code));
+  assert.equal(b.has('login_only'), false);
+  const { sign, qs } = passportSign(
+    [...u.searchParams.entries()],
+    [...b.entries()],
+  );
+  assert.equal(u.searchParams.get('sign'), sign);
+  assert.equal(u.searchParams.get('qs'), qs);
 });

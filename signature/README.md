@@ -11,9 +11,34 @@
 需要 Node.js 20+。首次使用先执行 `npm install`（依赖 `yaml` 解析配置）。
 
 ```powershell
-node src/http/server.js
+node src/main.js
 # [signer] listening on http://127.0.0.1:8790 bdms=1.0.1.19-fix.01
 ```
+
+## HTTP 日志
+
+每个请求处理完后向 stdout 输出一行访问日志，前五列与 Rust 后端的 `[HTTP]` 日志格式一致（状态码、耗时、客户端 IP、方法、路径），末尾额外显示本次请求生成的**签名类型**；`/sign` 还会带上被签名的上游请求：
+
+```text
+[HTTP] 2026/12/25 - 20:30:12 | 200 |         462µs |       127.0.0.1 | GET     "/healthz" | sign=-
+[HTTP] 2026/12/25 - 20:30:12 | 200 |       3.412ms |       127.0.0.1 | POST    "/sign" | sign=bdms-a_bogus target=POST https://www.douyin.com/passport/web/check_qrconnect/
+[HTTP] 2026/12/25 - 20:30:12 | 200 |       2.187ms |       127.0.0.1 | POST    "/im/send" | sign=pure-a_bogus+ticket-guard
+```
+
+| `sign` 值 | 接口 | 说明 |
+|---|---|---|
+| `bdms-a_bogus` / `pure-a_bogus` | `POST /sign` | 通用 `a_bogus`：普通抖音域名走 bdms，`imapi.douyin.com/v1/message/*` 走纯 JS 实现 |
+| `passport-sign+bdms-a_bogus` | `POST /passport/check_qrconnect` | passport `sign`/`qs` 混淆签名 + bdms `a_bogus` |
+| `bdms-a_bogus+ticket-guard` | `POST /passport/identity_token` | bdms `a_bogus` + ticket-guard 请求头 |
+| `passport-sign+bdms-a_bogus+ticket-guard` | `POST /passport/password_login` | passport 参数加密/签名 + bdms `a_bogus` + ticket-guard 请求头 |
+| `passport-sign+bdms-a_bogus+ticket-guard` | `POST /passport/send_code` | 登录短信验证码请求（`passport/web/send_code`，`type=24`）的 passport 加密/签名 |
+| `passport-sign+bdms-a_bogus+ticket-guard` / `passport-replay+bdms-a_bogus` | `POST /passport/sms_login` | 短信验证码登录请求（`passport/web/sms_login`）的 passport 加密/签名；或 2046 二次验证通过后重放原已签名请求 |
+| `pure-a_bogus+ticket-guard` | `POST /im/send` | 纯 JS `a_bogus` + ticket-guard 请求头/cookie |
+| `aes-gcm+bdms-a_bogus` | `POST /im/report` | AES-256-GCM 加密 body + bdms `a_bogus` |
+| `s_v_web_id` / `msToken` / `ticket-guard` | 对应 GET 接口 | 生成设备标识 / 会话 msToken / ticket-guard cookie |
+| `-` | 其他 | 未生成签名（`/healthz`、404、鉴权或参数校验失败等） |
+
+`sign` 只在真正开始生成签名时记录，所以 400/401 的失败请求保持 `-`。stdout 是终端时自动带颜色（状态码、方法、签名类型按类别着色），设置 `NO_COLOR=1` 可关闭。
 
 ## 配置
 
@@ -96,6 +121,40 @@ node scripts/live-check.js  # 走真实抖音接口验一次（只创建匿名�
 { "url": "https://www.douyin.com/passport/safe/get_identity_security_token/?...&a_bogus=...", "biz_trace_id": "a1b2c3d4" }
 ```
 
+### `POST /passport/send_code`
+
+构造并签名主登录短信验证码请求：`POST https://www.douyin.com/passport/web/send_code/`（与抖音 Web 登录页 SDK 的 `sendCodeRequest` 一致）。请求体：
+
+```json
+{ "mobile": "13800000000", "fp": "verify_...", "cookie": "ttwid=..." }
+```
+
+`mobile` 必须是 11 位大陆手机号，`fp` 必填，`cookie` 可选（会参与 `a_bogus` 计算）。`mobile` 与 `type=24` 用 passport XOR-5 混淆（`mobile`/`type` 两个字段），`is6Digits=1`、`mix_mode=1`、`fixed_mix_mode=1`。响应同密码登录：`{ "url", "body", "headers" }`；`headers` 是 ticket-guard 请求头，需要和 `content-type: application/x-www-form-urlencoded` 一起发给返回的 `url`。
+
+### `POST /passport/sms_login`
+
+构造并签名主登录短信验证码提交请求：`POST https://www.douyin.com/passport/web/sms_login/`（与 SDK 的 `smsLoginRequest` 一致）。请求体：
+
+```json
+{ "mobile": "13800000000", "code": "123456", "fp": "verify_...", "cookie": "ttwid=..." }
+```
+
+`code` 必须为 6 位数字。表单字段：`service=https://www.douyin.com`、`mix_mode=1`、`mobile`/`code`（XOR-5 混淆）、`fixed_mix_mode=1`。响应同 `/passport/send_code`。`send_code` 与 `sms_login` 必须由调用方用同一个 Cookie 容器依次发送（抖音把验证码与会话绑定）。
+
+该接口也接受 `replay` 对象重放触发 2046 的原已签名请求（官方 SDK 的 `isResend` 语义）：原 query 中的 passport `sign`/`qs`/nonces 保持不变，仅把 `biz_params` 与完成后的 `std_verify_way` 追加到表单并重签 `a_bogus`，`headers` 为刷新后的 ticket-guard 请求头：
+
+```json
+{
+  "replay": {
+    "url": "https://www.douyin.com/passport/web/sms_login/?...",
+    "body": "service=...",
+    "verify_way": "mobile_sms_verify",
+    "biz_params": { "passport_mfa_retry_tag": "1" }
+  },
+  "cookie": "ttwid=..."
+}
+```
+
 ### `POST /im/send`
 
 构造并签名 `POST https://imapi.douyin.com/v1/message/send` 的 URL（`verifyFp`、`fp`、`msToken`、`a_bogus`）。protobuf body 以 base64 传入，sidecar 会把精确字节交给 bdms 签名。
@@ -157,8 +216,9 @@ node scripts/live-check.js  # 走真实抖音接口验一次（只创建匿名�
 ```
 vendor/bdms-1.0.1.19-fix.01.js   官方 bdms，未修改，来源和校验值见 vendor/README.md
 src/config.js                    读取 backend/config.yml 的 signer 段（HTTP 层与算法层共用）
-src/http/                         HTTP 层：只做监听、鉴权、JSON 读写、参数校验和路由
-  server.js                      node:http 服务，/healthz 与各 POST 接口
+src/main.js                      入口与 HTTP 层：监听、鉴权、JSON 读写、参数校验和路由
+src/http/
+  access_log.js                  HTTP 访问日志（与控制台彩色输出）
 src/emulation/                   模拟算法层：浏览器环境、签名算法与抖音协议参数
   shim.js                        browser 全局垫片（navigator/document/screen/XHR 等）并加载 bdms
   signer.js                      bdms.init + sign()：驱动假 XHR 拿到带 a_bogus 的 URL；imapi /v1/message/* 改走纯 JS a_bogus
@@ -172,7 +232,7 @@ test/sign.test.js                node:test 单元测试（bdms 签名）
 test/douyin.test.js              node:test 单元测试（参数生成与请求构造）
 ```
 
-依赖方向只有一条：`http/server.js` → `emulation/*` → `config.js`，算法层不依赖 HTTP 层。
+依赖方向只有一条：`main.js` → `emulation/*` → `config.js`，算法层不依赖 HTTP 层。
 
 ## 已验证的事实（2026-12-23）
 
@@ -185,6 +245,6 @@ test/douyin.test.js              node:test 单元测试（参数生成与请求�
 
 ## 注意
 
-- `bdms` 会探测 `global`/`process`/`Error.stack`，垫片在加载后隐藏了这些 Node 全局并伪造了 stack；因此 `src/emulation/signer.js`、`src/http/server.js` 都在加载垫片前先保存了 `process` 引用，后续代码不要直接用全局 `process`。
+- `bdms` 会探测 `global`/`process`/`Error.stack`，垫片在加载后隐藏了这些 Node 全局并伪造了 stack；因此 `src/emulation/signer.js`、`src/main.js` 都在加载垫片前先保存了 `process` 引用，后续代码不要直接用全局 `process`。
 - `vendor/` 里的脚本版权归字节跳动所有，仅用于本项目的协议签名，不要再分发。
 - 只给本机 Rust 服务调用，默认绑定 `127.0.0.1`。

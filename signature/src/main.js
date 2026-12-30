@@ -7,18 +7,24 @@ const PROC = process;
 const fs = require('node:fs');
 const http = require('node:http');
 
-const { signer: settings } = require('../config');
-const { createSigner } = require('../emulation/signer');
-const { clientDataCookie } = require('../emulation/ticket_guard');
+const { signer: settings } = require('./config');
+const { createSigner } = require('./emulation/signer');
+const { clientDataCookie } = require('./emulation/ticket_guard');
+const { clientIp, logHttpAccess } = require('./http/access_log');
 const {
   genSWebId,
   getSessionMsToken,
   buildCheckQrconnect,
+  buildCheckQrconnectVerify,
+  buildCheckQrconnectReplay,
   buildIdentityToken,
   buildPasswordLogin,
+  buildSendSmsCode,
+  buildSmsLogin,
+  buildSmsLoginReplay,
   buildImSend,
   buildImReport,
-} = require('../emulation/douyin');
+} = require('./emulation/douyin');
 
 const HOST = settings.host;
 const PORT = settings.port;
@@ -111,7 +117,7 @@ function requireTimestamp(value) {
   }
 }
 
-async function route(req, res) {
+async function route(req, res, ctx) {
   const url = new URL(req.url, 'http://localhost');
 
   if (req.method === 'GET' && url.pathname === '/healthz') {
@@ -120,16 +126,19 @@ async function route(req, res) {
   }
 
   if (req.method === 'GET' && url.pathname === '/s_v_web_id') {
+    ctx.sign = 's_v_web_id';
     sendJson(res, 200, { s_v_web_id: genSWebId() });
     return;
   }
 
   if (req.method === 'GET' && url.pathname === '/ms_token') {
+    ctx.sign = 'msToken';
     sendJson(res, 200, { ms_token: getSessionMsToken() });
     return;
   }
 
   if (req.method === 'GET' && url.pathname === '/ticket_guard') {
+    ctx.sign = 'ticket-guard';
     sendJson(res, 200, {
       cookies: {
         bd_ticket_guard_client_data: clientDataCookie(),
@@ -172,15 +181,64 @@ async function route(req, res) {
     if (cookie != null && typeof cookie !== 'string') {
       throw new HttpError(400, 'cookie must be a string');
     }
+    const targetUrl = new URL(target);
+    ctx.sign = `${signer.signMode(target)}-a_bogus`;
+    ctx.target = `${String(method || 'GET').toUpperCase()} ${targetUrl.protocol}//${targetUrl.host}${targetUrl.pathname}`;
     sendJson(res, 200, signer.sign({ url: target, method, body, body_b64, headers, cookie }));
     return;
   }
 
   if (url.pathname === '/passport/check_qrconnect') {
-    const { fp, token, next } = payload;
+    const { fp, token, next, replay, verify } = payload;
+    if (replay != null) {
+      if (typeof replay !== 'object' || Array.isArray(replay)) {
+        throw new HttpError(400, 'replay must be an object');
+      }
+      requireString(replay.url, 'replay.url');
+      requireString(replay.body, 'replay.body');
+      requireString(replay.verify_way, 'replay.verify_way');
+      if (
+        replay.biz_params != null &&
+        (typeof replay.biz_params !== 'object' || Array.isArray(replay.biz_params))
+      ) {
+        throw new HttpError(400, 'replay.biz_params must be an object');
+      }
+      if (!isDouyinUrl(replay.url)) {
+        throw new HttpError(400, 'replay.url must be an https URL on a douyin.com host');
+      }
+      ctx.sign = 'passport-replay+bdms-a_bogus';
+      sendJson(res, 200, buildCheckQrconnectReplay(replay, signer));
+      return;
+    }
+    if (verify != null) {
+      if (typeof verify !== 'object' || Array.isArray(verify)) {
+        throw new HttpError(400, 'verify must be an object');
+      }
+      requireString(verify.verify_way, 'verify.verify_way');
+      if (
+        verify.biz_params != null &&
+        (typeof verify.biz_params !== 'object' || Array.isArray(verify.biz_params))
+      ) {
+        throw new HttpError(400, 'verify.biz_params must be an object');
+      }
+      requireString(fp, 'fp');
+      requireString(token, 'token');
+      requireString(next, 'next', { optional: true });
+      ctx.sign = 'passport-sign+bdms-a_bogus+verify';
+      sendJson(
+        res,
+        200,
+        buildCheckQrconnectVerify(
+          { fp, token, next, verify_way: verify.verify_way, biz_params: verify.biz_params },
+          signer,
+        ),
+      );
+      return;
+    }
     requireString(fp, 'fp');
     requireString(token, 'token');
     requireString(next, 'next', { optional: true });
+    ctx.sign = 'passport-sign+bdms-a_bogus';
     sendJson(res, 200, buildCheckQrconnect({ fp, token, next }, signer));
     return;
   }
@@ -189,6 +247,7 @@ async function route(req, res) {
     const { cookie, timestamp } = payload;
     requireString(cookie, 'cookie', { optional: true });
     requireTimestamp(timestamp);
+    ctx.sign = 'bdms-a_bogus+ticket-guard';
     sendJson(res, 200, buildIdentityToken({ cookie, timestamp }, signer));
     return;
   }
@@ -199,7 +258,59 @@ async function route(req, res) {
     requireString(password, 'password');
     requireString(fp, 'fp');
     requireString(cookie, 'cookie', { optional: true });
+    ctx.sign = 'passport-sign+bdms-a_bogus+ticket-guard';
     sendJson(res, 200, buildPasswordLogin({ account, password, fp, cookie }, signer));
+    return;
+  }
+
+  if (url.pathname === '/passport/send_code') {
+    const { mobile, fp, cookie } = payload;
+    requireString(mobile, 'mobile');
+    requireString(fp, 'fp');
+    requireString(cookie, 'cookie', { optional: true });
+    if (!/^1\d{10}$/.test(mobile)) {
+      throw new HttpError(400, 'mobile must be an 11-digit mainland phone number');
+    }
+    ctx.sign = 'passport-sign+bdms-a_bogus+ticket-guard';
+    sendJson(res, 200, buildSendSmsCode({ mobile, fp, cookie }, signer));
+    return;
+  }
+
+  if (url.pathname === '/passport/sms_login') {
+    const { mobile, code, fp, cookie, replay } = payload;
+    if (replay != null) {
+      if (typeof replay !== 'object' || Array.isArray(replay)) {
+        throw new HttpError(400, 'replay must be an object');
+      }
+      requireString(replay.url, 'replay.url');
+      requireString(replay.body, 'replay.body');
+      requireString(replay.verify_way, 'replay.verify_way');
+      if (
+        replay.biz_params != null &&
+        (typeof replay.biz_params !== 'object' || Array.isArray(replay.biz_params))
+      ) {
+        throw new HttpError(400, 'replay.biz_params must be an object');
+      }
+      if (!isDouyinUrl(replay.url)) {
+        throw new HttpError(400, 'replay.url must be an https URL on a douyin.com host');
+      }
+      requireString(cookie, 'cookie', { optional: true });
+      ctx.sign = 'passport-replay+bdms-a_bogus';
+      sendJson(res, 200, buildSmsLoginReplay({ ...replay, cookie }, signer));
+      return;
+    }
+    requireString(mobile, 'mobile');
+    requireString(code, 'code');
+    requireString(fp, 'fp');
+    requireString(cookie, 'cookie', { optional: true });
+    if (!/^1\d{10}$/.test(mobile)) {
+      throw new HttpError(400, 'mobile must be an 11-digit mainland phone number');
+    }
+    if (!/^\d{6}$/.test(code)) {
+      throw new HttpError(400, 'code must be 6 digits');
+    }
+    ctx.sign = 'passport-sign+bdms-a_bogus+ticket-guard';
+    sendJson(res, 200, buildSmsLogin({ mobile, code, fp, cookie }, signer));
     return;
   }
 
@@ -212,6 +323,7 @@ async function route(req, res) {
     }
     requireString(cookie, 'cookie', { optional: true });
     requireTimestamp(timestamp);
+    ctx.sign = 'pure-a_bogus+ticket-guard';
     sendJson(res, 200, buildImSend({ fp, body_b64, cookie, timestamp }, signer));
     return;
   }
@@ -245,6 +357,7 @@ async function route(req, res) {
     if (action_time_ms != null && (!Number.isInteger(action_time_ms) || action_time_ms <= 0)) {
       throw new HttpError(400, 'action_time_ms must be a positive integer');
     }
+    ctx.sign = 'aes-gcm+bdms-a_bogus';
     sendJson(
       res,
       200,
@@ -272,10 +385,44 @@ async function route(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  route(req, res).catch((err) => {
-    const status = err instanceof HttpError ? err.status : 500;
-    sendJson(res, status, { error: String((err && err.message) || err) });
-  });
+  const start = PROC.hrtime.bigint();
+  const method = req.method || '-';
+  let path = req.url || '/';
+  try {
+    path = new URL(path, 'http://localhost').pathname;
+  } catch {
+    // keep the raw request target
+  }
+  // Signature type produced while handling the request (shown in the log).
+  const ctx = { sign: '-', target: null };
+  const finish = () => {
+    const latencyUs = Number((PROC.hrtime.bigint() - start) / 1000n);
+    try {
+      logHttpAccess({
+        method,
+        path,
+        status: res.statusCode,
+        latencyUs,
+        ip: clientIp(req),
+        sign: ctx.sign,
+        target: ctx.target,
+      });
+    } catch {
+      // Access logging must never take the request down.
+    }
+  };
+
+  route(req, res, ctx).then(
+    () => finish(),
+    (err) => {
+      try {
+        const status = err instanceof HttpError ? err.status : 500;
+        sendJson(res, status, { error: String((err && err.message) || err) });
+      } finally {
+        finish();
+      }
+    },
+  );
 });
 
 // A few bdms code paths schedule work that throws asynchronously; do not let

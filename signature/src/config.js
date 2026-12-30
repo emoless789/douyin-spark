@@ -5,7 +5,7 @@
 // not read. Missing keys fall back to the defaults below.
 //
 // Loaded once at require time, so it must be required before the bdms shim
-// hides the `process` global (see emulation/shim.js / http/server.js).
+// hides the `process` global (see emulation/shim.js / main.js).
 
 const fs = require('node:fs');
 const path = require('node:path');
