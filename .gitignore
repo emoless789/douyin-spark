@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Build output
+/backend/target/
+/backend/target-*/
+/frontend/dist/
+
+# Runtime data and local config (config.yml holds DB password and tokens)
+/backend/config.yml
+/backend/data/
+/backend/log/
+/backend/.probe/
+/backend/forced_verify_qr.png
+
+# Logs
+*.log
+*.log.*
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Local editor / agent state
+.vscode/
+.claude/worktrees/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# signature/ is its own git repository (see README)
+/signature/
