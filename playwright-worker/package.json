@@ -1,0 +1,17 @@
+{
+  "name": "douyin-fire-playwright-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Playwright login worker for douyin-fire: drives a real local browser to complete Douyin sign-in and reports session cookies over HTTP",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1",
+    "yaml": "^2.9.1"
+  }
+}
