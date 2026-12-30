@@ -1,0 +1,18 @@
+{
+  "name": "douyin-fire-signer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sidecar signer for douyin-fire: generates Douyin web a_bogus signatures over HTTP",
+  "main": "src/http/server.js",
+  "scripts": {
+    "start": "node src/http/server.js",
+    "test": "node --test --test-force-exit",
+    "live-check": "node scripts/live-check.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  }
+}
