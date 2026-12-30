@@ -1,5 +1,5 @@
 use crate::domain::models::Schedule;
-use chrono::{Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{Duration, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 
 /// Converts a local wall-clock time to Unix milliseconds, resolving DST
 /// ambiguity to the earlier instant. Nonexistent local times (spring-forward
@@ -25,11 +25,6 @@ pub fn local_date(ms: i64) -> NaiveDate {
         .single()
         .unwrap_or_else(Local::now)
         .date_naive()
-}
-
-pub fn date_key_local(ms: i64) -> String {
-    let d = local_date(ms);
-    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
 }
 
 pub fn is_same_local_day(a: i64, b: i64) -> bool {
@@ -60,17 +55,6 @@ pub fn slot_for_date(date: NaiveDate, time: &str) -> Option<i64> {
     Some(local_to_ms(date.and_hms_opt(h, m, 0)?))
 }
 
-/// Today's occurrence of a schedule in local time, if today is a selected
-/// weekday. Does not check `enabled`.
-pub fn today_slot_ms(schedule: &Schedule, now_ms: i64) -> Option<i64> {
-    let now = Local.timestamp_millis_opt(now_ms).single()?;
-    let weekday = now.weekday().num_days_from_sunday() as u8;
-    if !schedule.days.contains(&weekday) {
-        return None;
-    }
-    slot_for_date(now.date_naive(), &schedule.time)
-}
-
 /// Every occurrence of `schedule` in `(since_ms, now_ms]`. Checks the local
 /// dates of both endpoints so a window straddling midnight still evaluates
 /// the previous day's slot.
@@ -83,10 +67,6 @@ pub fn slots_in_window(schedule: &Schedule, since_ms: i64, now_ms: i64) -> Vec<i
         dates.push(now_date);
     }
     for date in dates {
-        let weekday = date.weekday().num_days_from_sunday() as u8;
-        if !schedule.days.contains(&weekday) {
-            continue;
-        }
         let Some(slot) = slot_for_date(date, &schedule.time) else {
             continue;
         };
@@ -96,14 +76,6 @@ pub fn slots_in_window(schedule: &Schedule, since_ms: i64, now_ms: i64) -> Vec<i
     }
     out.sort_unstable();
     out
-}
-
-pub fn now_local_naive(now_ms: i64) -> NaiveDateTime {
-    Local
-        .timestamp_millis_opt(now_ms)
-        .single()
-        .map(|d| d.naive_local())
-        .unwrap_or_else(|| Local::now().naive_local())
 }
 
 #[cfg(test)]
@@ -122,36 +94,6 @@ mod tests {
     }
 
     #[test]
-    fn today_slot_respects_weekday_mask() {
-        let now = Local
-            .with_ymd_and_hms(2026, 12, 23, 10, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp_millis();
-        let weekday = Local
-            .timestamp_millis_opt(now)
-            .single()
-            .unwrap()
-            .weekday()
-            .num_days_from_sunday() as u8;
-        let mut schedule = Schedule {
-            id: "s".into(),
-            spark_id: "p".into(),
-            time: "12:30".into(),
-            days: vec![weekday],
-            messages: vec![SparkMessage::text("hi")],
-            enabled: true,
-            next_index: 0,
-            created_at: 0,
-            enabled_at: 0,
-        };
-        let slot = today_slot_ms(&schedule, now).expect("slot");
-        assert!(slot > now);
-        schedule.days = vec![(weekday + 1) % 7];
-        assert!(today_slot_ms(&schedule, now).is_none());
-    }
-
-    #[test]
     fn window_straddling_midnight_includes_previous_day_slot() {
         let since = Local
             .with_ymd_and_hms(2026, 12, 23, 23, 58, 50)
@@ -163,20 +105,12 @@ mod tests {
             .single()
             .unwrap()
             .timestamp_millis();
-        let since_weekday = Local
-            .timestamp_millis_opt(since)
-            .single()
-            .unwrap()
-            .weekday()
-            .num_days_from_sunday() as u8;
         let schedule = Schedule {
             id: "s".into(),
             spark_id: "p".into(),
             time: "23:59".into(),
-            days: vec![since_weekday],
-            messages: vec![SparkMessage::text("hi")],
+            message: SparkMessage::text("hi"),
             enabled: true,
-            next_index: 0,
             created_at: 0,
             enabled_at: 0,
         };

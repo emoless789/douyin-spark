@@ -51,6 +51,32 @@ signer:
   # 签名使用的 User-Agent。空字符串时使用内置 Chrome/138 UA；guard 文件含 ua 时采用它
   ua: ""
 
+# Playwright 浏览器登录 worker（playwright-worker/）。可选；不启用「浏览器登录」时无需关心。
+# 浏览器登录只负责让用户在真实浏览器窗口里手动登录并导入会话 Cookie；
+# 登录方式开关、无头模式、浏览器路径与超时也可以在管理后台「运行参数」里随时调整。
+playwright:
+  # 后端访问登录 worker 的地址（http://127.0.0.1:8791）
+  url: "http://127.0.0.1:8791"
+  # worker 监听地址（127.0.0.1）。只监听本机，不要暴露到公网
+  host: "127.0.0.1"
+  # worker 监听端口（8791）
+  port: 8791
+  # 鉴权 token，空字符串表示不鉴权。设置后后端与 worker 要填同一个值
+  token: ""
+  # 浏览器 profile 目录（持久化登录态，默认 backend/data/playwright-profile）
+  profile_dir: "data/playwright-profile"
+  # worker 未运行时是否由后端自动拉起（true）。关闭后需手动运行 `node playwright-worker/src/main.js`
+  auto_start: true
+  # 拉起 worker 使用的命令（node）与 worker 目录（../playwright-worker）
+  command: "node"
+  worker_dir: "../playwright-worker"
+  # 浏览器可执行文件路径。空字符串自动查找本机 Chrome / Edge；管理后台保存过值后以数据库为准
+  executable: ""
+  # 是否无头运行（false）。正常登录需要用户看到窗口并手动扫码/验证
+  headless: false
+  # 单次浏览器登录的等待超时（分钟，1–60，默认 10）
+  timeout_minutes: 10
+
 scheduler:
   # 是否运行后台定时发送任务（true）
   enabled: true
@@ -86,3 +112,5 @@ frontend:
   api_base_url: ""
   # Vite 开发/预览服务器把 /api 代理到的后端地址（http://127.0.0.1:8787）
   proxy_target: "http://127.0.0.1:8787"
+  # 验证码登录手机号输入框的默认值（可留空；登录后也会记住上次使用的号码）
+  douyin_sms_mobile: ""

@@ -20,14 +20,14 @@ async fn main() -> anyhow::Result<()> {
     );
     let state = AppState::new(cfg.clone(), ready.db).with_admin(ready.admin);
 
-    if cfg.scheduler_enabled {
-        let scheduler_state = state.clone();
-        tokio::spawn(async move {
-            scheduler::run_loop(scheduler_state).await;
-        });
-    }
+    // The loop is always started; whether it actually fires is a runtime
+    // setting editable in the admin console (`config.yml` only seeds it).
+    let scheduler_state = state.clone();
+    tokio::spawn(async move {
+        scheduler::run_loop(scheduler_state).await;
+    });
 
-    let app = api::app(state);
+    let app = api::app(state.clone());
     let listener = ready.listener;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     axum::serve(
@@ -36,6 +36,9 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+    // Stop the Playwright login worker only if this backend spawned it. A
+    // worker that was already running before startup is left alone.
+    state.douyin.shutdown_playwright_worker();
     Ok(())
 }
 

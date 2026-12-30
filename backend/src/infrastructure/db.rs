@@ -1,10 +1,31 @@
 use crate::common::error::ApiError;
-use crate::domain::models::{Delivery, DouyinAccount, WorkspaceData};
+use crate::domain::models::{Delivery, DouyinAccount, UserState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use std::collections::{BTreeMap, HashMap};
+use tokio::sync::broadcast;
+
+/// What happened to a user's data, pushed to open `/api/events` streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// The user's state (or profile) changed; clients should refetch.
+    State,
+    /// One or more of the user's sessions were revoked; clients should
+    /// re-check their session and sign out if it is gone.
+    Session,
+}
+
+#[derive(Clone, Debug)]
+pub struct UserNotice {
+    pub user_id: String,
+    pub kind: NoticeKind,
+}
+
+/// Capacity of the per-process notice fan-out. A slow subscriber that falls
+/// this far behind receives a single lagged notification instead of blocking.
+const NOTICE_CAPACITY: usize = 256;
 
 /// Persisted Douyin cookie state for a connected account.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -33,7 +54,7 @@ pub struct UserRow {
     pub email: String,
     pub password_hash: String,
     pub created_at: i64,
-    pub data: WorkspaceData,
+    pub data: UserState,
 }
 
 #[derive(Debug)]
@@ -60,6 +81,8 @@ impl From<CreateUserError> for ApiError {
 #[derive(Clone)]
 pub struct Db {
     pub(crate) pool: PgPool,
+    /// In-process fan-out for live updates. Shared by every clone of `Db`.
+    notices: broadcast::Sender<UserNotice>,
 }
 
 const SCHEMA_SQL: &str = r#"
@@ -91,7 +114,7 @@ CREATE TABLE IF NOT EXISTS douyin_sessions (
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at BIGINT;
--- One row per send attempt, mirrored from each workspace's history. No foreign
+-- One row per send attempt, mirrored from each user's state history. No foreign
 -- key: send records outlive a deleted account so statistics stay complete.
 CREATE TABLE IF NOT EXISTS deliveries (
     id TEXT PRIMARY KEY,
@@ -242,7 +265,24 @@ impl Db {
                     .await?;
             }
         }
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            notices: broadcast::channel(NOTICE_CAPACITY).0,
+        })
+    }
+
+    /// Subscribes to state and session notices for every user; callers
+    /// filter by `user_id`.
+    pub fn subscribe_notices(&self) -> broadcast::Receiver<UserNotice> {
+        self.notices.subscribe()
+    }
+
+    /// Fans a notice out to open streams. Having no subscribers is normal.
+    pub(crate) fn notify(&self, user_id: &str, kind: NoticeKind) {
+        let _ = self.notices.send(UserNotice {
+            user_id: user_id.to_string(),
+            kind,
+        });
     }
 
     pub async fn create_user(
@@ -252,7 +292,7 @@ impl Db {
         email: &str,
         password_hash: &str,
         created_at: i64,
-        data: &WorkspaceData,
+        data: &UserState,
     ) -> Result<(), CreateUserError> {
         let state = serde_json::to_value(data).map_err(|e| CreateUserError::Db(decode_error(e)))?;
         let result = sqlx::query(
@@ -293,7 +333,7 @@ impl Db {
         created_at: i64,
         state_json: String,
     ) -> sqlx::Result<UserRow> {
-        let data: WorkspaceData = serde_json::from_str(&state_json).map_err(decode_error)?;
+        let data: UserState = serde_json::from_str(&state_json).map_err(decode_error)?;
         Ok(UserRow {
             id,
             name,
@@ -354,7 +394,10 @@ impl Db {
         .execute(&self.pool)
         .await;
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.notify(user_id, NoticeKind::State);
+                Ok(())
+            }
             Err(e) if is_unique_violation(&e) => Err(CreateUserError::EmailTaken),
             Err(e) => Err(CreateUserError::Db(e)),
         }
@@ -377,6 +420,7 @@ impl Db {
             .bind(keep_token_hash)
             .execute(&self.pool)
             .await?;
+        self.notify(user_id, NoticeKind::Session);
         Ok(result.rows_affected())
     }
 
@@ -386,6 +430,7 @@ impl Db {
             .bind(user_id)
             .execute(&self.pool)
             .await?;
+        self.notify(user_id, NoticeKind::Session);
         Ok(())
     }
 
@@ -430,10 +475,14 @@ impl Db {
     }
 
     pub async fn delete_session(&self, token_hash: &str) -> sqlx::Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
-            .bind(token_hash)
-            .execute(&self.pool)
-            .await?;
+        let user_id: Option<String> =
+            sqlx::query_scalar("DELETE FROM sessions WHERE token_hash = $1 RETURNING user_id")
+                .bind(token_hash)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some(user_id) = user_id {
+            self.notify(&user_id, NoticeKind::Session);
+        }
         Ok(())
     }
 
@@ -445,7 +494,7 @@ impl Db {
         Ok(result.rows_affected())
     }
 
-    pub async fn load_workspace(&self, user_id: &str) -> sqlx::Result<Option<WorkspaceData>> {
+    pub async fn load_state(&self, user_id: &str) -> sqlx::Result<Option<UserState>> {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT state_json::text FROM users WHERE id = $1")
                 .bind(user_id)
@@ -460,18 +509,18 @@ impl Db {
         }
     }
 
-    /// Atomically load, modify and save a user's workspace. The row is locked
+    /// Atomically load, modify and save a user's state. The row is locked
     /// with `SELECT ... FOR UPDATE` for the duration of the transaction; if the
     /// closure returns an error nothing is written.
-    pub async fn mutate_workspace<T>(
+    pub async fn mutate_state<T>(
         &self,
         user_id: &str,
-        f: impl FnOnce(&mut WorkspaceData) -> Result<T, ApiError>,
+        f: impl FnOnce(&mut UserState) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        self.mutate_workspace_impl(user_id, f).await
+        self.mutate_state_impl(user_id, f).await
     }
 
-    /// Binds a real Douyin account to the workspace in one transaction.
+    /// Binds a real Douyin account to the user's state in one transaction.
     /// Contacts that are not bound to a real conversation are removed, with
     /// their plans and history.
     pub async fn attach_real_account(
@@ -479,7 +528,7 @@ impl Db {
         user_id: &str,
         account: DouyinAccount,
     ) -> Result<(), ApiError> {
-        self.mutate_workspace_impl(user_id, |ws| {
+        self.mutate_state_impl(user_id, |ws| {
             ws.prune_unbound_sparks();
             ws.douyin = Some(account);
             Ok(())
@@ -487,10 +536,10 @@ impl Db {
         .await
     }
 
-    async fn mutate_workspace_impl<T>(
+    async fn mutate_state_impl<T>(
         &self,
         user_id: &str,
-        f: impl FnOnce(&mut WorkspaceData) -> Result<T, ApiError>,
+        f: impl FnOnce(&mut UserState) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
         let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
         let raw: Option<String> = sqlx::query_scalar(
@@ -500,8 +549,8 @@ impl Db {
         .fetch_optional(&mut *tx)
         .await?;
         let raw = raw.ok_or_else(|| ApiError::not_found("用户不存在"))?;
-        let mut data: WorkspaceData = serde_json::from_str(&raw)
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("corrupt workspace JSON: {e}")))?;
+        let mut data: UserState = serde_json::from_str(&raw)
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("corrupt state JSON: {e}")))?;
         let before: HashMap<String, Delivery> = data
             .history
             .iter()
@@ -544,26 +593,27 @@ impl Db {
             }
         }
         let encoded = serde_json::to_value(&data)
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("encode workspace: {e}")))?;
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("encode state: {e}")))?;
         sqlx::query("UPDATE users SET state_json = $1 WHERE id = $2")
             .bind(encoded)
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.notify(user_id, NoticeKind::State);
         Ok(out)
     }
 
     /// Snapshot of users that have a Douyin account connected (for the scheduler).
     /// Disabled accounts are skipped so their plans never fire.
-    pub async fn connected_workspaces(&self) -> sqlx::Result<Vec<(String, WorkspaceData)>> {
+    pub async fn connected_states(&self) -> sqlx::Result<Vec<(String, UserState)>> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT id, state_json::text FROM users WHERE NOT disabled")
                 .fetch_all(&self.pool)
                 .await?;
         let mut out = Vec::new();
         for (id, text) in rows {
-            if let Ok(data) = serde_json::from_str::<WorkspaceData>(&text) {
+            if let Ok(data) = serde_json::from_str::<UserState>(&text) {
                 if data.douyin.is_some() {
                     out.push((id, data));
                 }
@@ -630,14 +680,5 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
-    }
-
-    pub async fn has_douyin_session(&self, user_id: &str) -> sqlx::Result<bool> {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM douyin_sessions WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(count > 0)
     }
 }

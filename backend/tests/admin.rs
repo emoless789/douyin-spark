@@ -38,6 +38,14 @@ fn test_cfg() -> Config {
         scheduler_enabled: false,
         scheduler_interval_secs: 15,
         session_ttl_secs: 3600,
+        playwright_url: "http://127.0.0.1:9".to_string(),
+        playwright_token: None,
+        playwright_auto_start: false,
+        playwright_command: "node".to_string(),
+        playwright_worker_dir: std::env::temp_dir(),
+        playwright_executable: String::new(),
+        playwright_headless: false,
+        playwright_timeout_minutes: 10,
     }
 }
 
@@ -223,15 +231,16 @@ async fn sends_are_mirrored_and_counted_for_the_console() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
+            "/api/sparks/batch",
             json!({
-                "name": "小明",
-                "douyinId": "dy_stat_01",
-                "tone": "sky",
-                "time": "09:00",
-                "days": [0, 1, 2, 3, 4, 5, 6],
-                "messages": ["早上好"],
-                "enabled": true
+                "sparks": [{
+                    "name": "小明",
+                    "douyinId": "dy_stat_01",
+                    "tone": "sky",
+                    "time": "09:00",
+                    "message": "早上好",
+                    "enabled": true
+                }]
             }),
             Some(&user),
         ),
@@ -268,12 +277,76 @@ async fn sends_are_mirrored_and_counted_for_the_console() {
     assert_eq!(row["hasCookies"], false);
     assert_eq!(row["today"]["failed"], 1);
     assert_eq!(row["sparkCount"], 1);
+    assert_eq!(row["allTime"]["sends"], 1);
+    assert_eq!(row["allTime"]["failed"], 1);
+    assert!(row["activeSessions"].as_i64().unwrap_or_default() >= 1);
+    assert!(row["lastDeliveryAt"].as_i64().is_some());
+
+    // Every schedule across all users, with owner, friend and delivery stats.
+    let (status, _, schedules) = send(&app, get_req("/api/admin/schedules", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(schedules["total"], 1);
+    let schedule = &schedules["items"][0];
+    assert_eq!(schedule["userEmail"], "sender@example.com");
+    assert_eq!(schedule["userName"], "测试用户");
+    assert_eq!(schedule["sparkName"], "小明");
+    assert_eq!(schedule["time"], "09:00");
+    assert_eq!(schedule["message"], "早上好");
+    assert_eq!(schedule["messagePreview"], "早上好");
+    assert_eq!(schedule["enabled"], true);
+    assert_eq!(schedule["delivery"]["total"], 1);
+    assert_eq!(schedule["delivery"]["failed"], 1);
+    assert_eq!(schedule["delivery"]["lastStatus"], "failed");
+    let (status, _, paused) = send(&app, get_req("/api/admin/schedules?enabled=paused", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused["total"], 0);
+    let (status, _, by_friend) = send(
+        &app,
+        get_req("/api/admin/schedules?q=%E5%B0%8F%E6%98%8E", Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_friend["total"], 1, "search matches the friend name");
+
+    // Every delivery across all users, with full details and filters.
+    let (status, _, deliveries) = send(&app, get_req("/api/admin/deliveries", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deliveries["total"], 1);
+    let delivery = &deliveries["items"][0];
+    assert_eq!(delivery["userName"], "测试用户");
+    assert_eq!(delivery["userEmail"], "sender@example.com");
+    assert_eq!(delivery["sparkName"], "小明");
+    assert_eq!(delivery["message"], "早上好");
+    assert_eq!(delivery["status"], "failed");
+    assert_eq!(delivery["scheduleId"], schedule_id.as_str());
+    assert!(delivery["error"].as_str().is_some(), "failed send keeps its error");
+    let (status, _, failed_only) =
+        send(&app, get_req("/api/admin/deliveries?status=failed", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed_only["total"], 1);
+    let (status, _, sent_only) = send(&app, get_req("/api/admin/deliveries?status=sent", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent_only["total"], 0);
+    let (status, _, by_message) = send(
+        &app,
+        get_req("/api/admin/deliveries?q=%E6%97%A9%E4%B8%8A", Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_message["total"], 1, "search matches the message text");
 
     let id = row["id"].as_str().unwrap().to_string();
     let (status, _, detail) = send(&app, get_req(&format!("/api/admin/users/{id}"), Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["deliveries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(detail["deliveriesTotal"], 1);
     assert_eq!(detail["stats"]["today"]["failed"], 1);
+    assert_eq!(detail["stats"]["allTime"]["sends"], 1);
+    assert!(
+        detail["sessions"].as_array().is_some_and(|s| !s.is_empty()),
+        "login sessions are listed without tokens"
+    );
+    assert!(detail["sessions"][0].get("token").is_none());
     assert!(detail.get("cookies").is_none(), "cookies must never be exposed");
 
     let (status, _, daily) = send(&app, get_req("/api/admin/stats/daily?days=7", Some(&admin))).await;
@@ -298,7 +371,7 @@ async fn disabling_and_resetting_a_user_is_enforced_and_audited() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, _, _) = send(&app, get_req("/api/workspace", Some(&user_cookie))).await;
+    let (status, _, _) = send(&app, get_req("/api/state", Some(&user_cookie))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "disabling revokes existing sessions");
     let (status, _, _) = send(
         &app,
@@ -512,6 +585,94 @@ async fn email_code_gates_registration_through_the_configured_provider() {
 }
 
 #[tokio::test]
+async fn changing_email_requires_a_code_sent_to_the_new_address() {
+    let (mock_url, sent) = spawn_mail_provider().await;
+    let (state, app) = state_with_admin().await;
+    let admin = admin_login(&app).await;
+    let user = register_user(&state, &app, "old@example.com").await;
+    let _taken = register_user(&state, &app, "taken@example.com").await;
+
+    let settings = json!({
+        "enabled": true,
+        "provider": "http",
+        "codeTtlMinutes": 10,
+        "subject": "验证码",
+        "http": {
+            "method": "POST",
+            "url": mock_url,
+            "headers": { "Content-Type": "application/json" },
+            "body": "{\"to\":\"{{to}}\",\"code\":\"{{code}}\"}"
+        },
+        "smtp": { "host": "", "port": 465, "tls": "tls", "username": "", "password": "", "from": "" }
+    });
+    let (status, _, _) = send(
+        &app,
+        json_req("PUT", "/api/admin/email-settings", settings, Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let request_code = |email: &str, cookie: &str| {
+        json_req(
+            "POST",
+            "/api/auth/email-change-code",
+            json!({ "email": email }),
+            Some(cookie),
+        )
+    };
+    let (status, _, _) = send(&app, request_code("old@example.com", &user)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the current address is not a change");
+    let (status, _, _) = send(&app, request_code("taken@example.com", &user)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "another account owns that address");
+
+    let change_to = |email: &str, code: Option<&str>| {
+        let mut body = json!({ "name": "测试用户", "email": email });
+        if let Some(code) = code {
+            body["code"] = json!(code);
+        }
+        json_req("PATCH", "/api/state/profile", body, Some(&user))
+    };
+    let (status, _, _) = send(&app, change_to("new@example.com", None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an email change needs a code");
+
+    let (status, _, body) = send(&app, request_code("new@example.com", &user)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["expiresInSeconds"], 600);
+    let (status, _, _) = send(&app, request_code("new@example.com", &user)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "one code per address per minute");
+    let code = {
+        let log = sent.0.lock().unwrap();
+        let (body, _) = log.last().expect("provider received the code");
+        assert_eq!(body["to"], "new@example.com");
+        body["code"].as_str().unwrap().to_string()
+    };
+
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let (status, _, body) = send(&app, change_to("new@example.com", Some(wrong))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "验证码不正确");
+
+    let (status, _, ws) = send(&app, change_to("new@example.com", Some(&code))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ws["user"]["email"], "new@example.com");
+
+    // The new address is the login now.
+    let (status, _, _) = send(
+        &app,
+        json_req("POST", "/api/auth/login", json!({ "email": "new@example.com", "password": "secret123" }), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The change request lands in the admin send log under its own purpose.
+    let (_, _, logs) = send(&app, get_req("/api/admin/email-logs", Some(&admin))).await;
+    let newest = &logs["items"][0];
+    assert_eq!(newest["purpose"], "email_change");
+    assert_eq!(newest["recipient"], "new@example.com");
+    assert_eq!(newest["status"], "sent");
+}
+
+#[tokio::test]
 async fn failed_sends_are_logged_with_the_provider_error() {
     let (_state, app) = state_with_admin().await;
     let admin = admin_login(&app).await;
@@ -558,4 +719,108 @@ async fn failed_sends_are_logged_with_the_provider_error() {
     assert_eq!(sent_only["total"], 0);
     let (_, _, everything) = send(&app, get_req("/api/admin/email-logs", Some(&admin))).await;
     assert_eq!(everything["total"], 1);
+}
+
+#[tokio::test]
+async fn runtime_settings_are_admin_only_validated_and_persisted() {
+    let (state, app) = state_with_admin().await;
+
+    let (status, _, _) = send(&app, get_req("/api/admin/runtime-settings", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let admin = admin_login(&app).await;
+    let (status, _, defaults) = send(&app, get_req("/api/admin/runtime-settings", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    // Scheduler values are seeded from config.yml (off in tests); the rest
+    // use the built-in defaults.
+    assert_eq!(defaults["schedulerEnabled"], false);
+    assert_eq!(defaults["schedulerIntervalSecs"], 15);
+    assert_eq!(defaults["chatSyncIntervalSecs"], 600);
+    assert_eq!(defaults["chatSyncLimit"], 300);
+    assert_eq!(defaults["sseHeartbeatSecs"], 15);
+    assert_eq!(defaults["sseSessionCheckSecs"], 30);
+    assert_eq!(defaults["fallbackPollSecs"], 60);
+    assert_eq!(
+        defaults["loginMethods"],
+        json!({ "qr": true, "password": true, "sms": true, "playwright": true })
+    );
+    assert_eq!(defaults["playwrightExecutable"], "");
+    assert_eq!(defaults["playwrightHeadless"], false);
+    assert_eq!(defaults["playwrightTimeoutMinutes"], 10);
+
+    let updated = json!({
+        "schedulerEnabled": true,
+        "schedulerIntervalSecs": 5,
+        "chatSyncIntervalSecs": 120,
+        "chatSyncLimit": 50,
+        "sseHeartbeatSecs": 10,
+        "sseSessionCheckSecs": 20,
+        "fallbackPollSecs": 30,
+        "loginMethods": { "qr": true, "password": false, "sms": true, "playwright": true },
+        "playwrightExecutable": "/usr/bin/chromium",
+        "playwrightHeadless": true,
+        "playwrightTimeoutMinutes": 5
+    });
+    let (status, _, saved) = send(
+        &app,
+        json_req("PUT", "/api/admin/runtime-settings", updated.clone(), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved, updated);
+
+    let (status, _, reread) = send(&app, get_req("/api/admin/runtime-settings", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reread, updated);
+
+    // The state snapshot hands the fallback poll interval to the browser.
+    let user_cookie = register_user(&state, &app, "runtime-settings@example.com").await;
+    let (status, _, snapshot) = send(&app, get_req("/api/state", Some(&user_cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot["fallbackPollSecs"], 30);
+
+    // Out-of-range values are rejected and leave the saved settings intact.
+    for (field, value) in [("schedulerIntervalSecs", 0), ("chatSyncLimit", 5000), ("sseHeartbeatSecs", 1)] {
+        let mut bad = updated.clone();
+        bad[field] = json!(value);
+        let (status, _, _) = send(
+            &app,
+            json_req("PUT", "/api/admin/runtime-settings", bad, Some(&admin)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value} must be rejected");
+    }
+    // A browser sign-in timeout out of range and a configuration with no
+    // sign-in method left are rejected as well.
+    let mut bad_timeout = updated.clone();
+    bad_timeout["playwrightTimeoutMinutes"] = json!(0);
+    let (status, _, _) = send(
+        &app,
+        json_req("PUT", "/api/admin/runtime-settings", bad_timeout, Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut no_methods = updated.clone();
+    no_methods["loginMethods"] =
+        json!({ "qr": false, "password": false, "sms": false, "playwright": false });
+    let (status, _, _) = send(
+        &app,
+        json_req("PUT", "/api/admin/runtime-settings", no_methods, Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, unchanged) = send(&app, get_req("/api/admin/runtime-settings", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unchanged, updated);
+
+    let (status, _, audit) = send(&app, get_req("/api/admin/audit", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .expect("audit items")
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"settings.update"), "audit actions: {actions:?}");
 }

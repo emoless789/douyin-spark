@@ -68,6 +68,33 @@ fn translate_en(message: &str) -> Option<String> {
 }
 
 const PREFIXES_EN: &[(&str, &str)] = &[
+    (
+        "登录尝试次数过多，当前已被抖音限流，暂时无法登录：",
+        "Too many login attempts. Douyin has temporarily rate-limited sign-in: ",
+    ),
+    (
+        "登录尝试次数过多，当前已被抖音限流，暂时无法获取验证码：",
+        "Too many attempts. Douyin has temporarily rate-limited verification codes: ",
+    ),
+    (
+        "扫码登录已在管理后台关闭",
+        "QR code sign-in is disabled in the admin console",
+    ),
+    (
+        "密码登录已在管理后台关闭",
+        "Password sign-in is disabled in the admin console",
+    ),
+    (
+        "短信验证码登录已在管理后台关闭",
+        "SMS sign-in is disabled in the admin console",
+    ),
+    (
+        "浏览器登录已在管理后台关闭",
+        "Browser sign-in is disabled in the admin console",
+    ),
+    ("发送验证码失败：", "Could not send the verification code: "),
+    ("抖音登录失败：", "Douyin sign-in failed: "),
+    ("签名服务调用失败：", "Signer call failed: "),
     ("请求邮件接口失败: ", "Failed to call the email API: "),
     ("邮件接口返回 ", "The email API returned "),
     ("创建 HTTP 客户端失败: ", "Failed to create the HTTP client: "),
@@ -103,6 +130,7 @@ fn exact_en(message: &str) -> Option<&'static str> {
             "The email verification code service is not enabled, so sign-up is unavailable"
         }
         "该邮箱已注册" => "This email is already registered",
+        "新邮箱与当前邮箱相同" => "The new email is the same as your current email",
         "请输入 6 位邮箱验证码" => "Enter the 6-digit email code",
         "请先获取邮箱验证码" => "Request an email code first",
         "验证码已过期，请重新获取" => "The code has expired. Request a new one",
@@ -116,14 +144,20 @@ fn exact_en(message: &str) -> Option<&'static str> {
         "登录方式无效" => "Invalid login method",
         "抖音号太长" => "Douyin ID is too long",
         "请先获取二维码" => "Get a QR code first",
+        "请先开始浏览器登录" => "Start browser sign-in first",
+        "至少保留一种登录方式" => "Keep at least one sign-in method enabled",
+        "浏览器路径太长" => "The browser path is too long",
         "二维码已不存在，请刷新" => "The QR code no longer exists. Refresh and try again",
+        "请输入 11 位手机号" => "Enter an 11-digit phone number",
+        "请先获取短信验证码" => "Request an SMS code first",
+        "手机号与已发送验证码的不一致，请重新获取" => {
+            "The phone number differs from the one the code was sent to. Request a new code"
+        }
+        "验证码已过期，请重新发送" => "The code has expired. Send a new one",
+        "请输入 6 位数字验证码" => "Enter the 6-digit verification code",
 
         // Schedules and send-now
-        "至少选择一个发送日" => "Choose at least one send day",
-        "发送日无效" => "Invalid send day",
-        "至少需要一条轮换文案" => "At least one message is required",
-        "轮换文案最多 12 条" => "At most 12 messages are allowed",
-        "轮换文案不能为空" => "Messages can't be empty",
+        "文案不能为空" => "Message can't be empty",
         "单条文案最多 200 个字符" => "Each message must be at most 200 characters",
         "时间格式应为 HH:mm" => "Time must be in HH:mm format",
         "计划不存在" => "Schedule not found",
@@ -140,16 +174,9 @@ fn exact_en(message: &str) -> Option<&'static str> {
         "该好友已添加守护" => "This friend is already on your list",
 
         // Chats and messages
-        "会话 ID 不能为空" => "Conversation ID can't be empty",
         "会话 ID 太长" => "Conversation ID is too long",
-        "会话 ID 无效" => "Invalid conversation ID",
         "会话短 ID 无效" => "Invalid short conversation ID",
         "会话类型无效" => "Invalid conversation type",
-        "缺少会话短 ID，请刷新聊天列表后重试" => {
-            "The short conversation ID is missing. Refresh the chat list and try again"
-        }
-        "翻页游标无效" => "Invalid pagination cursor",
-        "已读位置无效" => "Invalid read position",
 
         // Admin console
         "管理员账号未配置" => "The administrator account is not configured",
@@ -218,6 +245,10 @@ mod tests {
                 assert_eq!(
                     localize("请求邮件接口失败: timeout"),
                     "Failed to call the email API: timeout"
+                );
+                assert_eq!(
+                    localize("登录尝试次数过多，当前已被抖音限流，暂时无法登录：访问太频繁，请稍后再试（error_code=7）"),
+                    "Too many login attempts. Douyin has temporarily rate-limited sign-in: 访问太频繁，请稍后再试（error_code=7）"
                 );
                 // Unknown text falls back to the original message.
                 assert_eq!(localize("未知错误"), "未知错误");

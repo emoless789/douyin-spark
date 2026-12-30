@@ -2,30 +2,32 @@
 //! Slots missed while the server was down or while disconnected are never sent
 //! retroactively.
 
-use crate::domain::models::{Delivery, Spark, SparkMessage, message_at};
+use crate::domain::models::{Delivery, Spark, SparkMessage, schedule_message};
+use crate::app::settings;
 use crate::app::state::AppState;
 use crate::domain::time_util::{is_same_local_day, slots_in_window};
 use crate::common::util::now_ms;
-use crate::domain::models::WorkspaceData;
+use crate::domain::models::UserState;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-/// How often each real account's friends are refreshed from Douyin: the 火花
-/// streak and avatar come from the chat list, which is too heavy to poll.
-const CHAT_SYNC_INTERVAL_MS: i64 = 10 * 60_000;
-const CHAT_SYNC_LIMIT: usize = 300;
-
 pub async fn run_loop(state: AppState) {
-    let interval = Duration::from_secs(state.cfg.scheduler_interval_secs.max(1));
     let mut last_tick = now_ms();
-    info!(
-        interval_secs = state.cfg.scheduler_interval_secs,
-        "scheduler started"
-    );
+    info!("scheduler started");
     loop {
+        // Settings are re-read every cycle so admin changes (interval, on/off)
+        // apply without a restart.
+        let current = settings::load_or_default(&state).await;
+        let interval = Duration::from_secs(current.scheduler_interval_secs.max(1));
         tokio::time::sleep(interval).await;
         let now = now_ms();
+        if !current.scheduler_enabled {
+            // Paused: advance the window so re-enabling never sends the
+            // slots that were missed while paused.
+            last_tick = now;
+            continue;
+        }
         let since = last_tick;
         last_tick = now;
         tick(&state, since, now).await;
@@ -42,19 +44,26 @@ struct Due {
 
 /// Processes every schedule occurrence that falls in `(since, now]`.
 pub async fn tick(state: &AppState, since: i64, now: i64) {
-    let users = match state.db.connected_workspaces().await {
+    let current = settings::load_or_default(state).await;
+    let chat_sync_interval_ms = i64::try_from(current.chat_sync_interval_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000)
+        .max(1);
+    let chat_sync_limit = current.chat_sync_limit as usize;
+
+    let users = match state.db.connected_states().await {
         Ok(users) => users,
         Err(err) => {
-            warn!(error = %err, "scheduler failed to load workspaces");
+            warn!(error = %err, "scheduler failed to load states");
             return;
         }
     };
 
     for (user_id, _) in users {
-        sync_friends_if_due(state, &user_id, now).await;
+        sync_friends_if_due(state, &user_id, now, chat_sync_interval_ms, chat_sync_limit).await;
         let user_lock = state.send_lock(&user_id);
         let _guard = user_lock.lock().await;
-        let Some(ws) = state.db.load_workspace(&user_id).await.ok().flatten() else {
+        let Some(ws) = state.db.load_state(&user_id).await.ok().flatten() else {
             continue;
         };
         if ws.douyin.is_none() {
@@ -79,7 +88,7 @@ pub async fn tick(state: &AppState, since: i64, now: i64) {
             let spark_id = item.spark_id.clone();
             let message = item.message.clone();
             let slot = item.slot;
-            let committed = state.db.mutate_workspace(&user_id, |latest| {
+            let committed = state.db.mutate_state(&user_id, |latest| {
                 // Never record a second delivery for the same plan and day.
                 if latest.history.iter().any(|d| {
                     d.schedule_id == schedule_id && is_same_local_day(d.scheduled_for, slot)
@@ -101,14 +110,6 @@ pub async fn tick(state: &AppState, since: i64, now: i64) {
                     error,
                 });
                 latest.history.sort_by_key(|d| std::cmp::Reverse(d.sent_at));
-                if send_result.is_ok() {
-                    if let Some(schedule) =
-                        latest.schedules.iter_mut().find(|s| s.id == schedule_id)
-                    {
-                        let len = schedule.messages.len().max(1);
-                        schedule.next_index = (schedule.next_index + 1) % len;
-                    }
-                }
                 Ok(true)
             })
             .await;
@@ -130,10 +131,16 @@ pub async fn tick(state: &AppState, since: i64, now: i64) {
 }
 
 /// Refreshes every bound friend's 火花 streak and avatar from the Douyin chat
-/// list, at most once per `CHAT_SYNC_INTERVAL_MS` per real account. A failed
-/// refresh is logged and retried on the next interval; stored values stay put.
-async fn sync_friends_if_due(state: &AppState, user_id: &str, now: i64) {
-    let Some(ws) = state.db.load_workspace(user_id).await.ok().flatten() else {
+/// list, at most once per `interval_ms` per real account. A failed refresh is
+/// logged and retried on the next interval; stored values stay put.
+async fn sync_friends_if_due(
+    state: &AppState,
+    user_id: &str,
+    now: i64,
+    interval_ms: i64,
+    limit: usize,
+) {
+    let Some(ws) = state.db.load_state(user_id).await.ok().flatten() else {
         return;
     };
     if ws.douyin.is_none() {
@@ -142,10 +149,10 @@ async fn sync_friends_if_due(state: &AppState, user_id: &str, now: i64) {
     if !ws.sparks.iter().any(|s| s.conversation_id.is_some()) {
         return;
     }
-    if !state.claim_chat_sync(user_id, now, CHAT_SYNC_INTERVAL_MS) {
+    if !state.claim_chat_sync(user_id, now, interval_ms) {
         return;
     }
-    let chats = match state.douyin.list_chats(user_id, CHAT_SYNC_LIMIT).await {
+    let chats = match state.douyin.list_chats(user_id, limit).await {
         Ok(chats) => chats,
         Err(err) => {
             warn!(user_id = %short_id(user_id), error = ?err, "friend sync failed");
@@ -154,7 +161,7 @@ async fn sync_friends_if_due(state: &AppState, user_id: &str, now: i64) {
     };
     let result = state
         .db
-        .mutate_workspace(user_id, |latest| {
+        .mutate_state(user_id, |latest| {
             let mut updated = 0usize;
             for spark in latest.sparks.iter_mut() {
                 let Some(cid) = spark.conversation_id.as_deref() else {
@@ -185,10 +192,10 @@ async fn sync_friends_if_due(state: &AppState, user_id: &str, now: i64) {
     }
 }
 
-fn collect_due(ws: &WorkspaceData, since: i64, now: i64) -> Vec<Due> {
+fn collect_due(ws: &UserState, since: i64, now: i64) -> Vec<Due> {
     let mut due = Vec::new();
     for schedule in &ws.schedules {
-        if !schedule.enabled || schedule.messages.is_empty() {
+        if !schedule.enabled {
             continue;
         }
         for slot in slots_in_window(schedule, since, now) {
@@ -204,7 +211,7 @@ fn collect_due(ws: &WorkspaceData, since: i64, now: i64) -> Vec<Due> {
             let Some(spark) = ws.sparks.iter().find(|s| s.id == schedule.spark_id) else {
                 continue;
             };
-            let Some(message) = message_at(schedule) else {
+            let Some(message) = schedule_message(schedule) else {
                 continue;
             };
             due.push(Due {

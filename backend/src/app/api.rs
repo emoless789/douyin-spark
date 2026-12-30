@@ -1,13 +1,14 @@
-use crate::middleware::auth::{
+﻿use crate::middleware::auth::{
     AuthUser, clear_session_cookie_value, dummy_password_hash, hash_password, issue_session,
     read_session_token, session_cookie_value, token_hash, verify_password,
 };
 use crate::common::error::ApiError;
 use crate::domain::models::{
     Delivery, DouyinAccount, Schedule, Spark, SparkMessage, SparkStatus, StickerMessage, TONES,
-    User, WorkspaceData, WorkspaceView, message_at,
+    User, UserState, StateSnapshot, schedule_message,
 };
 use crate::domain::seed;
+use crate::app::settings;
 use crate::app::state::AppState;
 use crate::domain::time_util::is_valid_time;
 use crate::common::util::now_ms;
@@ -20,10 +21,10 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Instant;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -122,66 +123,43 @@ fn validate_password(password: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn clean_days(raw: &[u8]) -> Result<Vec<u8>, ApiError> {
-    let mut days = raw.to_vec();
-    days.sort_unstable();
-    days.dedup();
-    if days.is_empty() {
-        return Err(ApiError::bad_request("至少选择一个发送日"));
-    }
-    if days.iter().any(|d| *d > 6) {
-        return Err(ApiError::bad_request("发送日无效"));
-    }
-    Ok(days)
-}
-
-fn clean_messages(raw: &[SparkMessage]) -> Result<Vec<SparkMessage>, ApiError> {
-    if raw.is_empty() {
-        return Err(ApiError::bad_request("至少需要一条轮换文案"));
-    }
-    if raw.len() > 12 {
-        return Err(ApiError::bad_request("轮换文案最多 12 条"));
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    for item in raw {
-        match item {
-            SparkMessage::Text(text) => {
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    return Err(ApiError::bad_request("轮换文案不能为空"));
-                }
-                if trimmed.chars().count() > 200 {
-                    return Err(ApiError::bad_request("单条文案最多 200 个字符"));
-                }
-                out.push(SparkMessage::Text(trimmed.to_string()));
+fn clean_message(raw: SparkMessage) -> Result<SparkMessage, ApiError> {
+    match raw {
+        SparkMessage::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("文案不能为空"));
             }
-            SparkMessage::Sticker(sticker) => {
-                let sticker_id = sticker.sticker_id.trim();
-                if sticker_id.is_empty() || sticker_id.chars().count() > 128 {
-                    return Err(ApiError::bad_request("表情标识无效"));
-                }
-                let name = sticker.name.trim();
-                if name.chars().count() > 64 {
-                    return Err(ApiError::bad_request("表情名称太长"));
-                }
-                let url = sticker.url.trim();
-                if url.chars().count() > 2048
-                    || !crate::modules::douyin::is_allowed_sticker_url(url)
-                {
-                    return Err(ApiError::bad_request("表情链接无效，请重新选择表情"));
-                }
-                let dim = |value: Option<u32>| value.filter(|n| (1..=1024).contains(n));
-                out.push(SparkMessage::Sticker(StickerMessage {
-                    sticker_id: sticker_id.to_string(),
-                    name: name.to_string(),
-                    url: url.to_string(),
-                    width: dim(sticker.width),
-                    height: dim(sticker.height),
-                }));
+            if trimmed.chars().count() > 200 {
+                return Err(ApiError::bad_request("单条文案最多 200 个字符"));
             }
+            Ok(SparkMessage::Text(trimmed.to_string()))
+        }
+        SparkMessage::Sticker(sticker) => {
+            let sticker_id = sticker.sticker_id.trim();
+            if sticker_id.is_empty() || sticker_id.chars().count() > 128 {
+                return Err(ApiError::bad_request("表情标识无效"));
+            }
+            let name = sticker.name.trim();
+            if name.chars().count() > 64 {
+                return Err(ApiError::bad_request("表情名称太长"));
+            }
+            let url = sticker.url.trim();
+            if url.chars().count() > 2048
+                || !crate::modules::douyin::is_allowed_sticker_url(url)
+            {
+                return Err(ApiError::bad_request("表情链接无效，请重新选择表情"));
+            }
+            let dim = |value: Option<u32>| value.filter(|n| (1..=1024).contains(n));
+            Ok(SparkMessage::Sticker(StickerMessage {
+                sticker_id: sticker_id.to_string(),
+                name: name.to_string(),
+                url: url.to_string(),
+                width: dim(sticker.width),
+                height: dim(sticker.height),
+            }))
         }
     }
-    Ok(out)
 }
 
 fn clean_time(raw: &str) -> Result<String, ApiError> {
@@ -192,19 +170,48 @@ fn clean_time(raw: &str) -> Result<String, ApiError> {
     Ok(time.to_string())
 }
 
-async fn view_for_user(state: &AppState, user_id: &str) -> Result<WorkspaceView, ApiError> {
+/// Normalises a batch id list: trims, drops blanks and duplicates, and caps
+/// the size so one request cannot fan out unbounded work.
+fn clean_ids(
+    raw: &[String],
+    empty_message: &str,
+    too_many_message: &str,
+) -> Result<Vec<String>, ApiError> {
+    let mut seen = HashSet::new();
+    let mut ids = Vec::with_capacity(raw.len());
+    for id in raw {
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Err(ApiError::bad_request(empty_message));
+    }
+    if ids.len() > 200 {
+        return Err(ApiError::bad_request(too_many_message));
+    }
+    Ok(ids)
+}
+
+async fn view_for_user(state: &AppState, user_id: &str) -> Result<StateSnapshot, ApiError> {
     let row = state
         .db
         .find_user_by_id(user_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
-    Ok(WorkspaceView {
+    let current = settings::load_or_default(state).await;
+    Ok(StateSnapshot {
         user: User {
             name: row.name,
             email: row.email,
         },
         data: row.data,
+        fallback_poll_secs: current.fallback_poll_secs,
     })
 }
 
@@ -212,14 +219,39 @@ async fn view_for_user(state: &AppState, user_id: &str) -> Result<WorkspaceView,
 // Health
 // ---------------------------------------------------------------------------
 
-async fn health(State(state): State<AppState>) -> Json<Value> {
+pub(crate) async fn health(State(state): State<AppState>) -> Json<Value> {
     let signer = state.douyin.signer_health().await.ok();
+    let current = settings::load_or_default(&state).await;
+    let worker = state.douyin.playwright_health(&current).await.ok();
+    let playwright_ready = worker
+        .as_ref()
+        .is_some_and(|w| w.ok && w.playwright && !w.browser.is_empty());
+    let configured = !current.playwright_executable.trim().is_empty();
     Json(json!({
         "ok": true,
         "service": "douyin-fire",
         "version": env!("CARGO_PKG_VERSION"),
         "signer": signer.is_some(),
         "signer_bdms": signer.as_ref().map(|h| h.bdms.clone()),
+        // Which sign-in methods the connect panel should offer. Enforced
+        // server-side by the login endpoints as well.
+        "loginMethods": current.login_methods,
+        // Whether the optional Playwright login worker is reachable and can
+        // launch a browser right now (the protocol signer is unaffected).
+        "playwright": {
+            "ready": playwright_ready,
+            "worker": worker.is_some(),
+            "browser": worker
+                .as_ref()
+                .map(|w| w.browser.clone())
+                .filter(|b| !b.is_empty() || configured)
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+            "error": worker
+                .as_ref()
+                .map(|w| w.error.clone())
+                .filter(|e| !e.is_empty()),
+        },
     }))
 }
 
@@ -228,7 +260,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct RegisterReq {
+pub(crate) struct RegisterReq {
     name: String,
     email: String,
     password: String,
@@ -237,13 +269,13 @@ struct RegisterReq {
 }
 
 #[derive(Deserialize)]
-struct EmailCodeReq {
+pub(crate) struct EmailCodeReq {
     email: String,
 }
 
 /// Sends a registration code to an unregistered address. Rate limited per
 /// address (one per minute) and per client IP.
-async fn send_email_code(
+pub(crate) async fn send_email_code(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     Json(req): Json<EmailCodeReq>,
@@ -295,9 +327,89 @@ async fn send_email_code(
     Ok(Json(json!({ "ok": true, "expiresInSeconds": ttl_secs })))
 }
 
+/// Sends a code to the address a signed-in user wants to switch to.
+/// `update_profile` only accepts an email change with a valid code for it.
+pub(crate) async fn send_email_change_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ClientIp(ip): ClientIp,
+    Json(req): Json<EmailCodeReq>,
+) -> Result<Json<Value>, ApiError> {
+    let settings = crate::infrastructure::email::load_settings(&state).await?;
+    if !settings.enabled {
+        return Err(ApiError::unavailable("邮箱验证码服务未开启"));
+    }
+    let email = validate_email(&req.email)?;
+    if email.contains(['"', '\\']) {
+        return Err(ApiError::bad_request("邮箱地址包含不支持的字符"));
+    }
+    let row = state
+        .db
+        .find_user_by_id(&user.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::unauthorized("账号不存在"))?;
+    let lower = email.to_lowercase();
+    if lower == row.email.to_lowercase() {
+        return Err(ApiError::bad_request("新邮箱与当前邮箱相同"));
+    }
+    enforce_rate(&state, "email_change_code_ip", &ip, 10, 600_000)?;
+    enforce_rate(&state, "email_change_code_user", &user.id, 5, 600_000)?;
+    enforce_rate(&state, "email_change_code_email", &lower, 1, 60_000)?;
+    if state
+        .db
+        .find_user_by_email(&lower)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(ApiError::conflict("该邮箱已注册"));
+    }
+    let code = crate::infrastructure::email::generate_code();
+    let now = now_ms();
+    let ttl_secs = settings.code_ttl_minutes.clamp(1, 30) * 60;
+    state
+        .db
+        .save_email_code(
+            &lower,
+            crate::infrastructure::email::PURPOSE_CHANGE_EMAIL,
+            &crate::infrastructure::email::code_hash(&lower, &code),
+            now,
+            now + ttl_secs * 1000,
+        )
+        .await?;
+    let outcome = crate::infrastructure::email::send_code(&settings, &email, &code).await;
+    crate::infrastructure::email::record_attempt(
+        &state,
+        crate::infrastructure::email::PURPOSE_CHANGE_EMAIL,
+        &email,
+        &settings.provider,
+        &ip,
+        &outcome,
+    )
+    .await;
+    outcome.map_err(ApiError::BadGateway)?;
+    Ok(Json(json!({ "ok": true, "expiresInSeconds": ttl_secs })))
+}
+
+
+/// Turns a failed verification-code check into a client-facing error.
+fn ensure_code_valid(check: crate::modules::admin::db::CodeCheck) -> Result<(), ApiError> {
+    use crate::modules::admin::db::CodeCheck;
+    match check {
+        CodeCheck::Ok => Ok(()),
+        CodeCheck::Missing => Err(ApiError::bad_request("请先获取邮箱验证码")),
+        CodeCheck::Expired => Err(ApiError::bad_request("验证码已过期，请重新获取")),
+        CodeCheck::TooManyAttempts => {
+            Err(ApiError::bad_request("错误次数过多，请重新获取验证码"))
+        }
+        CodeCheck::Mismatch => Err(ApiError::bad_request("验证码不正确")),
+    }
+}
+
 
 #[derive(Deserialize)]
-struct LoginReq {
+pub(crate) struct LoginReq {
     email: String,
     password: String,
 }
@@ -312,11 +424,11 @@ async fn session_headers(state: &AppState, user_id: &str) -> Result<HeaderMap, A
     Ok(headers)
 }
 
-async fn register(
+pub(crate) async fn register(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     Json(req): Json<RegisterReq>,
-) -> Result<(StatusCode, HeaderMap, Json<WorkspaceView>), ApiError> {
+) -> Result<(StatusCode, HeaderMap, Json<StateSnapshot>), ApiError> {
     let name = validate_name(&req.name)?;
     let email = validate_email(&req.email)?;
     validate_password(&req.password)?;
@@ -348,7 +460,7 @@ async fn register(
         hash_password(req.password).await?
     };
     let user_id = format!("usr_{}", Uuid::new_v4().simple());
-    let data = seed::empty_workspace(now);
+    let data = seed::empty_state(now);
     let code = req.code.as_deref().map(str::trim).unwrap_or_default();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
         return Err(ApiError::bad_request("请输入 6 位邮箱验证码"));
@@ -363,36 +475,29 @@ async fn register(
         )
         .await
         .map_err(internal)?;
-    use crate::modules::admin::db::CodeCheck;
-    match check {
-        CodeCheck::Ok => {}
-        CodeCheck::Missing => return Err(ApiError::bad_request("请先获取邮箱验证码")),
-        CodeCheck::Expired => return Err(ApiError::bad_request("验证码已过期，请重新获取")),
-        CodeCheck::TooManyAttempts => {
-            return Err(ApiError::bad_request("错误次数过多，请重新获取验证码"));
-        }
-        CodeCheck::Mismatch => return Err(ApiError::bad_request("验证码不正确")),
-    }
+    ensure_code_valid(check)?;
     state
         .db
         .create_user(&user_id, &name, &email, &hash, now, &data)
         .await?;
     let headers = session_headers(&state, &user_id).await?;
+    let fallback_poll_secs = settings::load_or_default(&state).await.fallback_poll_secs;
     Ok((
         StatusCode::CREATED,
         headers,
-        Json(WorkspaceView {
+        Json(StateSnapshot {
             user: User { name, email },
             data,
+            fallback_poll_secs,
         }),
     ))
 }
 
-async fn login(
+pub(crate) async fn login(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     Json(req): Json<LoginReq>,
-) -> Result<(HeaderMap, Json<WorkspaceView>), ApiError> {
+) -> Result<(HeaderMap, Json<StateSnapshot>), ApiError> {
     let email = validate_email(&req.email)?;
     let email_lower = email.to_lowercase();
     enforce_rate(&state, "login_ip", &ip, 30, 300_000)?;
@@ -427,19 +532,21 @@ async fn login(
     let _ = state.db.purge_expired_sessions(now).await;
     let _ = state.db.set_last_login(&row.id, now).await;
     let headers = session_headers(&state, &row.id).await?;
+    let fallback_poll_secs = settings::load_or_default(&state).await.fallback_poll_secs;
     Ok((
         headers,
-        Json(WorkspaceView {
+        Json(StateSnapshot {
             user: User {
                 name: row.name,
                 email: row.email,
             },
             data: row.data,
+            fallback_poll_secs,
         }),
     ))
 }
 
-async fn logout(
+pub(crate) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<Value>), ApiError> {
@@ -460,13 +567,13 @@ async fn logout(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ChangePasswordReq {
+pub(crate) struct ChangePasswordReq {
     current_password: String,
     new_password: String,
 }
 
 #[derive(Deserialize)]
-struct DeleteAccountReq {
+pub(crate) struct DeleteAccountReq {
     password: String,
 }
 
@@ -500,7 +607,7 @@ async fn confirm_current_password(
     }
 }
 
-async fn change_password(
+pub(crate) async fn change_password(
     State(state): State<AppState>,
     user: AuthUser,
     headers: HeaderMap,
@@ -533,12 +640,13 @@ async fn change_password(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_account(
+pub(crate) async fn delete_account(
     State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<DeleteAccountReq>,
 ) -> Result<(HeaderMap, Json<Value>), ApiError> {
     confirm_current_password(&state, &user.id, req.password).await?;
+    state.douyin.cancel_playwright_login(&user.id).await;
     state.db.delete_user(&user.id).await.map_err(internal)?;
     let mut out = HeaderMap::new();
     out.insert(
@@ -549,48 +657,84 @@ async fn delete_account(
 }
 
 // ---------------------------------------------------------------------------
-// Workspace
+// User state
 // ---------------------------------------------------------------------------
 
-async fn get_workspace(
+pub(crate) async fn get_state(
     State(state): State<AppState>,
     user: AuthUser,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
     view_for_user(&state, &user.id).await.map(Json)
 }
 
 #[derive(Deserialize)]
-struct ProfileReq {
+pub(crate) struct ProfileReq {
     name: String,
     email: String,
+    /// Code sent to the new address; required only when the email changes.
+    #[serde(default)]
+    code: Option<String>,
 }
 
-async fn update_profile(
+pub(crate) async fn update_profile(
     State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<ProfileReq>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
     let name = validate_name(&req.name)?;
     let email = validate_email(&req.email)?;
+    let lower = email.to_lowercase();
+    let row = state
+        .db
+        .find_user_by_id(&user.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::unauthorized("账号不存在"))?;
+    if lower != row.email.to_lowercase() {
+        if state
+            .db
+            .find_user_by_email(&lower)
+            .await
+            .map_err(internal)?
+            .is_some()
+        {
+            return Err(ApiError::conflict("该邮箱已注册"));
+        }
+        let code = req.code.as_deref().map(str::trim).unwrap_or_default();
+        if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ApiError::bad_request("请输入 6 位邮箱验证码"));
+        }
+        let check = state
+            .db
+            .check_email_code(
+                &lower,
+                crate::infrastructure::email::PURPOSE_CHANGE_EMAIL,
+                &crate::infrastructure::email::code_hash(&lower, code),
+                now_ms(),
+            )
+            .await
+            .map_err(internal)?;
+        ensure_code_valid(check)?;
+    }
     state.db.update_profile(&user.id, &name, &email).await?;
     view_for_user(&state, &user.id).await.map(Json)
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PrefsReq {
+pub(crate) struct PrefsReq {
     #[serde(default)]
     notify_failure: Option<bool>,
     #[serde(default)]
     notify_summary: Option<bool>,
 }
 
-async fn update_prefs(
+pub(crate) async fn update_prefs(
     State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<PrefsReq>,
-) -> Result<Json<WorkspaceView>, ApiError> {
-    state.db.mutate_workspace(&user.id, |ws| {
+) -> Result<Json<StateSnapshot>, ApiError> {
+    state.db.mutate_state(&user.id, |ws| {
         if let Some(v) = req.notify_failure {
             ws.prefs.notify_failure = v;
         }
@@ -608,14 +752,13 @@ async fn update_prefs(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AddSparkReq {
+pub(crate) struct AddSparkReq {
     name: String,
     #[serde(default)]
     douyin_id: String,
     tone: String,
     time: String,
-    days: Vec<u8>,
-    messages: Vec<SparkMessage>,
+    message: SparkMessage,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -643,8 +786,7 @@ struct PreparedSpark {
     douyin_id: String,
     tone: String,
     time: String,
-    days: Vec<u8>,
-    messages: Vec<SparkMessage>,
+    message: SparkMessage,
     enabled: bool,
     conversation_id: Option<String>,
     conversation_short_id: Option<String>,
@@ -672,8 +814,7 @@ fn prepare_spark(req: AddSparkReq) -> Result<PreparedSpark, ApiError> {
         return Err(ApiError::bad_request("抖音号太长"));
     }
     let time = clean_time(&req.time)?;
-    let days = clean_days(&req.days)?;
-    let messages = clean_messages(&req.messages)?;
+    let message = clean_message(req.message)?;
     let enabled = req.enabled.unwrap_or(true);
     let conversation_id = req
         .conversation_id
@@ -737,8 +878,7 @@ fn prepare_spark(req: AddSparkReq) -> Result<PreparedSpark, ApiError> {
         douyin_id,
         tone: req.tone,
         time,
-        days,
-        messages,
+        message,
         enabled,
         conversation_id,
         conversation_short_id,
@@ -751,7 +891,7 @@ fn prepare_spark(req: AddSparkReq) -> Result<PreparedSpark, ApiError> {
     })
 }
 
-fn insert_spark(ws: &mut WorkspaceData, spark: PreparedSpark, now: i64) -> Result<(), ApiError> {
+fn insert_spark(ws: &mut UserState, spark: PreparedSpark, now: i64) -> Result<(), ApiError> {
     if ws.douyin.is_none() {
         return Err(ApiError::bad_request("请先连接抖音账号"));
     }
@@ -782,38 +922,25 @@ fn insert_spark(ws: &mut WorkspaceData, spark: PreparedSpark, now: i64) -> Resul
         id: schedule_id,
         spark_id,
         time: spark.time,
-        days: spark.days,
-        messages: spark.messages,
+        message: spark.message,
         enabled: spark.enabled,
-        next_index: 0,
         created_at: now,
         enabled_at: now,
     });
     Ok(())
 }
 
-async fn add_spark(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Json(req): Json<AddSparkReq>,
-) -> Result<Json<WorkspaceView>, ApiError> {
-    let prepared = prepare_spark(req)?;
-    let now = now_ms();
-    state.db.mutate_workspace(&user.id, |ws| insert_spark(ws, prepared, now)).await?;
-    view_for_user(&state, &user.id).await.map(Json)
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AddSparksReq {
+pub(crate) struct AddSparksReq {
     sparks: Vec<AddSparkReq>,
 }
 
-async fn add_sparks(
+pub(crate) async fn add_sparks(
     State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<AddSparksReq>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
     if req.sparks.is_empty() {
         return Err(ApiError::bad_request("请至少选择一位好友"));
     }
@@ -827,7 +954,7 @@ async fn add_sparks(
         .map(prepare_spark)
         .collect::<Result<Vec<_>, _>>()?;
     let now = now_ms();
-    state.db.mutate_workspace(&user.id, |ws| {
+    state.db.mutate_state(&user.id, |ws| {
         for spark in prepared {
             insert_spark(ws, spark, now)?;
         }
@@ -838,33 +965,29 @@ async fn add_sparks(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SaveScheduleReq {
+pub(crate) struct SaveScheduleReq {
     time: String,
-    days: Vec<u8>,
-    messages: Vec<SparkMessage>,
+    message: SparkMessage,
     enabled: bool,
 }
 
-async fn save_schedule(
+pub(crate) async fn save_schedule(
     State(state): State<AppState>,
     user: AuthUser,
     Path(schedule_id): Path<String>,
     Json(req): Json<SaveScheduleReq>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
     let time = clean_time(&req.time)?;
-    let days = clean_days(&req.days)?;
-    let messages = clean_messages(&req.messages)?;
+    let message = clean_message(req.message)?;
     let now = now_ms();
 
-    state.db.mutate_workspace(&user.id, |ws| {
+    state.db.mutate_state(&user.id, |ws| {
         let Some(schedule) = ws.schedules.iter_mut().find(|s| s.id == schedule_id) else {
             return Err(ApiError::not_found("计划不存在"));
         };
         schedule.time = time;
-        schedule.days = days;
-        schedule.messages = messages;
+        schedule.message = message;
         schedule.enabled = req.enabled;
-        schedule.next_index = 0;
         if req.enabled {
             schedule.enabled_at = now;
         }
@@ -875,22 +998,22 @@ async fn save_schedule(
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct ToggleReq {
+pub(crate) struct ToggleReq {
     #[serde(default)]
     enabled: Option<bool>,
 }
 
 /// Flip a plan, or set it to an explicit desired state. Explicit state makes
 /// repeated clicks from a laggy client idempotent instead of double-flipping.
-async fn toggle_schedule(
+pub(crate) async fn toggle_schedule(
     State(state): State<AppState>,
     user: AuthUser,
     Path(schedule_id): Path<String>,
     body: Option<Json<ToggleReq>>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
     let desired = body.and_then(|b| b.enabled);
     let now = now_ms();
-    state.db.mutate_workspace(&user.id, |ws| {
+    state.db.mutate_state(&user.id, |ws| {
         let Some(schedule) = ws.schedules.iter_mut().find(|s| s.id == schedule_id) else {
             return Err(ApiError::not_found("计划不存在"));
         };
@@ -905,17 +1028,159 @@ async fn toggle_schedule(
     view_for_user(&state, &user.id).await.map(Json)
 }
 
-async fn send_now(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScheduleIdsReq {
+    schedule_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToggleSchedulesReq {
+    schedule_ids: Vec<String>,
+    enabled: bool,
+}
+
+/// Flip several plans to the same explicit state in one state write.
+pub(crate) async fn toggle_schedules(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<ToggleSchedulesReq>,
+) -> Result<Json<StateSnapshot>, ApiError> {
+    let ids = clean_ids(
+        &req.schedule_ids,
+        "请至少选择一位好友",
+        "一次最多操作 200 位好友",
+    )?;
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let enabled = req.enabled;
+    let now = now_ms();
+    state
+        .db
+        .mutate_state(&user.id, |ws| {
+            let mut changed = 0usize;
+            for schedule in ws.schedules.iter_mut() {
+                if !wanted.contains(schedule.id.as_str()) {
+                    continue;
+                }
+                let was_enabled = schedule.enabled;
+                schedule.enabled = enabled;
+                if enabled && !was_enabled {
+                    schedule.enabled_at = now;
+                }
+                changed += 1;
+            }
+            if changed == 0 {
+                return Err(ApiError::not_found("计划不存在"));
+            }
+            Ok(())
+        })
+        .await?;
+    view_for_user(&state, &user.id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SaveSchedulesReq {
+    schedule_ids: Vec<String>,
+    time: String,
+    message: SparkMessage,
+    enabled: bool,
+}
+
+/// Apply one schedule configuration (time, message, enabled state) to
+/// several friends at once.
+pub(crate) async fn save_schedules(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<SaveSchedulesReq>,
+) -> Result<Json<StateSnapshot>, ApiError> {
+    let ids = clean_ids(
+        &req.schedule_ids,
+        "请至少选择一位好友",
+        "一次最多操作 200 位好友",
+    )?;
+    let time = clean_time(&req.time)?;
+    let message = clean_message(req.message)?;
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let now = now_ms();
+    state
+        .db
+        .mutate_state(&user.id, |ws| {
+            let mut changed = 0usize;
+            for schedule in ws.schedules.iter_mut() {
+                if !wanted.contains(schedule.id.as_str()) {
+                    continue;
+                }
+                schedule.time = time.clone();
+                schedule.message = message.clone();
+                schedule.enabled = req.enabled;
+                if req.enabled {
+                    schedule.enabled_at = now;
+                }
+                changed += 1;
+            }
+            if changed == 0 {
+                return Err(ApiError::not_found("计划不存在"));
+            }
+            Ok(())
+        })
+        .await?;
+    view_for_user(&state, &user.id).await.map(Json)
+}
+
+/// Remove several friends together with their schedules and delivery history.
+pub(crate) async fn delete_sparks(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<SparkIdsReq>,
+) -> Result<Json<StateSnapshot>, ApiError> {
+    let ids = clean_ids(
+        &req.spark_ids,
+        "请至少选择一位好友",
+        "一次最多操作 200 位好友",
+    )?;
+    let wanted: HashSet<String> = ids.into_iter().collect();
+    state
+        .db
+        .mutate_state(&user.id, |ws| {
+            let removed: HashSet<String> = ws
+                .sparks
+                .iter()
+                .filter(|spark| wanted.contains(&spark.id))
+                .map(|spark| spark.id.clone())
+                .collect();
+            if removed.is_empty() {
+                return Err(ApiError::not_found("好友不存在"));
+            }
+            ws.sparks.retain(|spark| !removed.contains(&spark.id));
+            ws.schedules
+                .retain(|schedule| !removed.contains(&schedule.spark_id));
+            ws.history
+                .retain(|delivery| !removed.contains(&delivery.spark_id));
+            Ok(())
+        })
+        .await?;
+    view_for_user(&state, &user.id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SparkIdsReq {
+    spark_ids: Vec<String>,
+}
+
+pub(crate) async fn send_now(
     State(state): State<AppState>,
     user: AuthUser,
     Path(schedule_id): Path<String>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
     let lock = state.send_lock(&user.id);
     let _guard = lock.lock().await;
 
     let ws = state
         .db
-        .load_workspace(&user.id)
+        .load_state(&user.id)
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
@@ -928,7 +1193,7 @@ async fn send_now(
         .find(|s| s.id == schedule_id)
         .cloned()
         .ok_or_else(|| ApiError::not_found("计划不存在"))?;
-    let message = message_at(&schedule)
+    let message = schedule_message(&schedule)
         .ok_or_else(|| ApiError::bad_request("该计划还没有可发送的文案"))?;
     let now = now_ms();
     let spark = ws
@@ -947,7 +1212,7 @@ async fn send_now(
         Err(err) => ("failed", Some(err)),
     };
 
-    state.db.mutate_workspace(&user.id, |latest| {
+    state.db.mutate_state(&user.id, |latest| {
         if latest.douyin.is_none() {
             return Err(ApiError::bad_request("请先连接抖音账号"));
         }
@@ -962,28 +1227,157 @@ async fn send_now(
             error: error.clone(),
         });
         latest.history.sort_by(|a, b| b.sent_at.cmp(&a.sent_at));
-        if status == "sent" {
-            if let Some(current) = latest.schedules.iter_mut().find(|s| s.id == schedule_id) {
-                let len = current.messages.len().max(1);
-                current.next_index = (current.next_index + 1) % len;
-            }
-        }
         Ok(())
     }).await?;
     view_for_user(&state, &user.id).await.map(Json)
 }
 
-async fn retry_delivery(
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchSendItem {
+    schedule_id: String,
+    spark_id: String,
+    name: String,
+    /// `sent`, `failed`, or `skipped` when the plan or its message is missing.
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchSendResponse {
+    state: StateSnapshot,
+    results: Vec<BatchSendItem>,
+}
+
+struct BatchAttempt {
+    schedule_id: String,
+    spark_id: String,
+    message: SparkMessage,
+    status: &'static str,
+    error: Option<String>,
+}
+
+/// Send each selected plan's next message in one request. Sends run
+/// sequentially under the user's send lock, and one recipient failing never
+/// aborts the rest of the batch; every attempt is recorded in delivery history
+/// and reported back in `results`.
+pub(crate) async fn send_now_batch(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(delivery_id): Path<String>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+    Json(req): Json<ScheduleIdsReq>,
+) -> Result<Json<BatchSendResponse>, ApiError> {
+    let ids = clean_ids(
+        &req.schedule_ids,
+        "请至少选择一位好友",
+        "一次最多操作 200 位好友",
+    )?;
     let lock = state.send_lock(&user.id);
     let _guard = lock.lock().await;
 
     let ws = state
         .db
-        .load_workspace(&user.id)
+        .load_state(&user.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("用户不存在"))?;
+    if ws.douyin.is_none() {
+        return Err(ApiError::bad_request("请先连接抖音账号"));
+    }
+
+    let mut results = Vec::with_capacity(ids.len());
+    let mut attempts = Vec::new();
+    let now = now_ms();
+    for id in &ids {
+        let Some(schedule) = ws.schedules.iter().find(|s| &s.id == id) else {
+            results.push(BatchSendItem {
+                schedule_id: id.clone(),
+                spark_id: String::new(),
+                name: String::new(),
+                status: "skipped",
+                error: Some("计划不存在".to_string()),
+            });
+            continue;
+        };
+        let Some(spark) = ws.sparks.iter().find(|s| s.id == schedule.spark_id) else {
+            results.push(BatchSendItem {
+                schedule_id: schedule.id.clone(),
+                spark_id: schedule.spark_id.clone(),
+                name: String::new(),
+                status: "skipped",
+                error: Some("好友不存在".to_string()),
+            });
+            continue;
+        };
+        let Some(message) = schedule_message(schedule) else {
+            results.push(BatchSendItem {
+                schedule_id: schedule.id.clone(),
+                spark_id: spark.id.clone(),
+                name: spark.name.clone(),
+                status: "skipped",
+                error: Some("该计划还没有设置文案".to_string()),
+            });
+            continue;
+        };
+        let send_result = state.douyin.send_message(&user.id, spark, &message).await;
+        let (status, error) = match send_result {
+            Ok(()) => ("sent", None),
+            Err(err) => ("failed", Some(err)),
+        };
+        results.push(BatchSendItem {
+            schedule_id: schedule.id.clone(),
+            spark_id: spark.id.clone(),
+            name: spark.name.clone(),
+            status,
+            error: error.clone(),
+        });
+        attempts.push(BatchAttempt {
+            schedule_id: schedule.id.clone(),
+            spark_id: spark.id.clone(),
+            message,
+            status,
+            error,
+        });
+    }
+
+    if !attempts.is_empty() {
+        state
+            .db
+            .mutate_state(&user.id, |latest| {
+                for attempt in &attempts {
+                    latest.history.push(Delivery {
+                        id: format!("delivery-{}", Uuid::new_v4().simple()),
+                        schedule_id: attempt.schedule_id.clone(),
+                        spark_id: attempt.spark_id.clone(),
+                        message: attempt.message.clone(),
+                        status: attempt.status.to_string(),
+                        scheduled_for: now,
+                        sent_at: now_ms(),
+                        error: attempt.error.clone(),
+                    });
+                }
+                latest.history.sort_by(|a, b| b.sent_at.cmp(&a.sent_at));
+                Ok(())
+            })
+            .await?;
+    }
+
+    let view = view_for_user(&state, &user.id).await?;
+    Ok(Json(BatchSendResponse { state: view, results }))
+}
+
+pub(crate) async fn retry_delivery(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(delivery_id): Path<String>,
+) -> Result<Json<StateSnapshot>, ApiError> {
+    let lock = state.send_lock(&user.id);
+    let _guard = lock.lock().await;
+
+    let ws = state
+        .db
+        .load_state(&user.id)
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
@@ -1015,7 +1409,7 @@ async fn retry_delivery(
         Err(err) => ("failed", Some(err)),
     };
 
-    state.db.mutate_workspace(&user.id, |latest| {
+    state.db.mutate_state(&user.id, |latest| {
         let Some(current) = latest.history.iter_mut().find(|d| d.id == delivery_id) else {
             return Err(ApiError::not_found("发送记录不存在"));
         };
@@ -1025,21 +1419,6 @@ async fn retry_delivery(
         latest
             .history
             .sort_by_key(|d| std::cmp::Reverse(d.sent_at));
-        // Completing a retry consumes the rotation slot when the plan still
-        // points at the retried message; otherwise leave its position alone.
-        if status == "sent" {
-            if let Some(schedule) = latest
-                .schedules
-                .iter_mut()
-                .find(|s| s.id == delivery.schedule_id)
-            {
-                let len = schedule.messages.len().max(1);
-                let current_message = schedule.messages.get(schedule.next_index % len);
-                if current_message.is_some_and(|m| m == &delivery.message) {
-                    schedule.next_index = (schedule.next_index + 1) % len;
-                }
-            }
-        }
         Ok(())
     }).await?;
     view_for_user(&state, &user.id).await.map(Json)
@@ -1049,26 +1428,29 @@ async fn retry_delivery(
 // Douyin connect
 // ---------------------------------------------------------------------------
 
-async fn douyin_qr_start(
+pub(crate) async fn douyin_qr_start(
     State(state): State<AppState>,
     user: AuthUser,
-) -> Result<Json<crate::modules::douyin::QrSnapshot>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_login_method(&state, "qr").await?;
     enforce_rate(&state, "qr_start_user", &user.id, 30, 300_000)?;
     let snapshot = state.douyin.start_qr(&user.id).await?;
-    Ok(Json(snapshot))
+    // Polling state must never be cached by a browser or reverse proxy: a
+    // cached snapshot keeps handing back an old expires_at/qr_serial.
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot)))
 }
 
-async fn douyin_qr_status(
+pub(crate) async fn douyin_qr_status(
     State(state): State<AppState>,
     user: AuthUser,
-) -> Result<Json<crate::modules::douyin::QrSnapshot>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     match state.douyin.poll_qr(&user.id).await? {
-        Some(snapshot) => Ok(Json(snapshot)),
+        Some(snapshot) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot))),
         None => Err(ApiError::not_found("请先获取二维码")),
     }
 }
 
-async fn douyin_qr_image(
+pub(crate) async fn douyin_qr_image(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1084,25 +1466,87 @@ async fn douyin_qr_image(
     }
 }
 
-async fn douyin_qr_cancel(
+pub(crate) async fn douyin_qr_cancel(
     State(state): State<AppState>,
     user: AuthUser,
-) -> Json<Value> {
+) -> impl IntoResponse {
     state.douyin.cancel_qr(&user.id);
-    Json(json!({ "ok": true }))
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "ok": true })))
+}
+
+/// Sends the SMS code for a QR login paused at Douyin's 2046 second
+/// verification (lite MFA form replayed from the official page).
+pub(crate) async fn douyin_qr_send_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    enforce_rate(&state, "qr_send_code_user", &user.id, 6, 300_000)?;
+    let result = state.douyin.send_qr_verify_code(&user.id).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
 }
 
 #[derive(Deserialize)]
-struct PasswordReq {
+pub(crate) struct ValidateCodeReq {
+    code: String,
+}
+
+/// Submits the SMS code for a QR login paused at Douyin's 2046 second
+/// verification. The QR poll loop keeps running and finishes the login once
+/// Douyin accepts the verification.
+pub(crate) async fn douyin_qr_validate_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<ValidateCodeReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let code = req.code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ApiError::bad_request("请输入 6 位数字验证码"));
+    }
+    enforce_rate(&state, "qr_validate_code_user", &user.id, 10, 300_000)?;
+    let result = state.douyin.validate_qr_verify_code(&user.id, code).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
+/// Starts the original-device QR way of Douyin's 2046 second verification.
+/// The returned snapshot carries `verify.qr`; the normal `/douyin/qr/status`
+/// poll advances the verification QR alongside the login QR.
+pub(crate) async fn douyin_qr_verify_start(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    enforce_rate(&state, "qr_verify_start_user", &user.id, 12, 300_000)?;
+    let snapshot = state.douyin.start_qr_verify(&user.id).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot)))
+}
+
+pub(crate) async fn douyin_qr_verify_image(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    match state.douyin.qr_verify_image(&user.id).await {
+        Some((mime, bytes)) => Ok((
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )),
+        None => Err(ApiError::not_found("验证二维码已不存在，请重新获取")),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PasswordReq {
     account: String,
     password: String,
 }
 
-async fn douyin_password(
+pub(crate) async fn douyin_password(
     State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<PasswordReq>,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
+    ensure_login_method(&state, "password").await?;
     let account = req.account.trim();
     if account.is_empty() {
         return Err(ApiError::bad_request("请输入抖音账号"));
@@ -1124,51 +1568,190 @@ async fn douyin_password(
     view_for_user(&state, &user.id).await.map(Json)
 }
 
-// ---------------------------------------------------------------------------
-// Douyin chat list / history
-// ---------------------------------------------------------------------------
-
-struct ConvRef {
-    id: String,
-    conv_type: u32,
-    short_id: u64,
+/// Strips whitespace and validates a mainland-China mobile number.
+fn normalize_mainland_mobile(raw: &str) -> Result<String, ApiError> {
+    let mobile: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if mobile.len() != 11
+        || !mobile.starts_with('1')
+        || !mobile.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ApiError::bad_request("请输入 11 位手机号"));
+    }
+    Ok(mobile)
 }
 
-fn parse_conv_params(
-    conversation_id: &str,
-    conversation_type: Option<u32>,
-    conversation_short_id: Option<&str>,
-) -> Result<ConvRef, ApiError> {
-    let id = conversation_id.trim();
-    if id.is_empty() {
-        return Err(ApiError::bad_request("会话 ID 不能为空"));
+// ---------------------------------------------------------------------------
+// Douyin login methods (admin-tunable) and Playwright browser login
+// ---------------------------------------------------------------------------
+
+/// Loads the admin-tunable runtime settings and rejects `method` when an
+/// administrator switched it off in the console.
+async fn ensure_login_method(state: &AppState, method: &str) -> Result<(), ApiError> {
+    let current = settings::load_or_default(state).await;
+    if current.login_methods.allows(method) {
+        return Ok(());
     }
-    if id.chars().count() > 256 {
-        return Err(ApiError::bad_request("会话 ID 太长"));
-    }
-    if id.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(ApiError::bad_request("会话 ID 无效"));
-    }
-    let conv_type = match conversation_type {
-        Some(t) if t == 1 || t == 2 => t,
-        Some(_) => return Err(ApiError::bad_request("会话类型无效")),
-        None => if id.contains(':') { 1 } else { 2 },
+    let label = match method {
+        "qr" => "扫码登录",
+        "password" => "密码登录",
+        "sms" => "短信验证码登录",
+        "playwright" => "浏览器登录",
+        _ => method,
     };
-    let short_raw = conversation_short_id.unwrap_or("").trim();
-    if short_raw.is_empty() {
-        return Err(ApiError::bad_request(
-            "缺少会话短 ID，请刷新聊天列表后重试",
-        ));
-    }
-    let short_id = short_raw
-        .parse::<u64>()
-        .map_err(|_| ApiError::bad_request("会话短 ID 无效"))?;
-    Ok(ConvRef {
-        id: id.to_string(),
-        conv_type,
-        short_id,
-    })
+    Err(ApiError::forbidden(format!(
+        "{label}已在管理后台关闭，请改用其他登录方式"
+    )))
 }
+
+/// Opens a Playwright-driven browser window on the backend host for the
+/// logged-in user to complete Douyin sign-in. The returned snapshot is polled
+/// through `/douyin/playwright/status` until `done` (session imported) or a
+/// terminal state. IM sending keeps using the protocol path after import.
+pub(crate) async fn douyin_playwright_start(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_login_method(&state, "playwright").await?;
+    enforce_rate(&state, "playwright_start_user", &user.id, 20, 300_000)?;
+    let snapshot = state.douyin.start_playwright_login(&user.id).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot)))
+}
+
+pub(crate) async fn douyin_playwright_status(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Response, ApiError> {
+    match state.douyin.poll_playwright_login(&user.id).await? {
+        Some(snapshot) => Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(snapshot),
+        ).into_response()),
+        None => Err(ApiError::not_found("请先开始浏览器登录")),
+    }
+}
+
+pub(crate) async fn douyin_playwright_cancel(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> impl IntoResponse {
+    state.douyin.cancel_playwright_login(&user.id).await;
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SmsSendCodeReq {
+    mobile: String,
+}
+
+/// Sends the SMS code for a primary Douyin login (phone + code, `type=24`).
+pub(crate) async fn douyin_sms_send_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<SmsSendCodeReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_login_method(&state, "sms").await?;
+    let mobile = normalize_mainland_mobile(&req.mobile)?;
+    enforce_rate(&state, "douyin_sms_send_user", &user.id, 6, 300_000)?;
+    let result = state.douyin.send_login_sms_code(&user.id, &mobile).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SmsLoginReq {
+    mobile: String,
+    code: String,
+}
+
+/// Submits a primary Douyin login code. A 2046 answer keeps the flow alive
+/// and returns `status: "verify"` with the second-verification options.
+pub(crate) async fn douyin_sms_login(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<SmsLoginReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_login_method(&state, "sms").await?;
+    let mobile = normalize_mainland_mobile(&req.mobile)?;
+    let code = req.code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::bad_request("请输入 6 位数字验证码"));
+    }
+    enforce_rate(&state, "douyin_sms_login_user", &user.id, 10, 300_000)?;
+    let snapshot = state.douyin.sms_login(&user.id, &mobile, code).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot)))
+}
+
+/// Polls the active primary SMS login. Drives the post-2046 replay once
+/// second verification succeeded and returns the final account on success.
+pub(crate) async fn douyin_sms_login_status(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    match state.douyin.poll_sms_login(&user.id).await? {
+        Some(snapshot) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot))),
+        None => Err(ApiError::not_found("请先获取短信验证码")),
+    }
+}
+
+/// Sends the secondary SMS code for a primary SMS login paused at a 2046
+/// second-verification decision.
+pub(crate) async fn douyin_sms_verify_send_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    enforce_rate(&state, "sms_verify_send_user", &user.id, 6, 300_000)?;
+    let result = state.douyin.send_sms_verify_code(&user.id).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
+/// Submits the secondary SMS code for a primary SMS login paused at a 2046
+/// second-verification decision.
+pub(crate) async fn douyin_sms_verify_validate_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<ValidateCodeReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let code = req.code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ApiError::bad_request("请输入 6 位数字验证码"));
+    }
+    enforce_rate(&state, "sms_verify_validate_user", &user.id, 10, 300_000)?;
+    let result = state
+        .douyin
+        .validate_sms_verify_code(&user.id, code)
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+}
+
+/// Starts the original-device QR way of the 2046 second verification for a
+/// primary SMS login. The normal SMS login status poll advances it.
+pub(crate) async fn douyin_sms_verify_qr_start(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    enforce_rate(&state, "sms_verify_qr_start_user", &user.id, 12, 300_000)?;
+    let snapshot = state.douyin.start_sms_verify_qr(&user.id).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot)))
+}
+
+pub(crate) async fn douyin_sms_verify_qr_image(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse, ApiError> {
+    match state.douyin.sms_verify_qr_image(&user.id).await {
+        Some((mime, bytes)) => Ok((
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )),
+        None => Err(ApiError::not_found("验证二维码已不存在，请重新获取")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Douyin chat list
+// ---------------------------------------------------------------------------
 
 async fn load_connected_account(
     state: &AppState,
@@ -1176,7 +1759,7 @@ async fn load_connected_account(
 ) -> Result<DouyinAccount, ApiError> {
     let ws = state
         .db
-        .load_workspace(user_id)
+        .load_state(user_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| ApiError::not_found("用户不存在"))?;
@@ -1185,12 +1768,12 @@ async fn load_connected_account(
 }
 
 #[derive(Deserialize)]
-struct ChatsQuery {
+pub(crate) struct ChatsQuery {
     #[serde(default)]
     limit: Option<usize>,
 }
 
-async fn douyin_chats(
+pub(crate) async fn douyin_chats(
     State(state): State<AppState>,
     user: AuthUser,
     Query(query): Query<ChatsQuery>,
@@ -1205,7 +1788,7 @@ async fn douyin_chats(
     Ok(Json(json!({ "chats": chats })))
 }
 
-async fn douyin_stickers(
+pub(crate) async fn douyin_stickers(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, ApiError> {
@@ -1233,110 +1816,18 @@ async fn douyin_stickers(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MessagesQuery {
-    conversation_id: String,
-    #[serde(default)]
-    conversation_type: Option<u32>,
-    #[serde(default)]
-    conversation_short_id: Option<String>,
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-async fn douyin_chat_messages(
+pub(crate) async fn douyin_disconnect(
     State(state): State<AppState>,
     user: AuthUser,
-    Query(query): Query<MessagesQuery>,
-) -> Result<Json<crate::modules::douyin::proto::MessagePage>, ApiError> {
-    enforce_rate(&state, "douyin_chat_messages_user", &user.id, 120, 300_000)?;
-    let conv = parse_conv_params(
-        &query.conversation_id,
-        query.conversation_type,
-        query.conversation_short_id.as_deref(),
-    )?;
-    let cursor_raw = query.cursor.as_deref().unwrap_or("").trim();
-    let cursor = if cursor_raw.is_empty() {
-        0
-    } else {
-        cursor_raw
-            .parse::<u64>()
-            .map_err(|_| ApiError::bad_request("翻页游标无效"))?
-    };
-    let limit = query.limit.unwrap_or(50).clamp(1, 100);
-    load_connected_account(&state, &user.id).await?;
-    let page = state
-        .douyin
-        .chat_messages(
-            &user.id,
-            &conv.id,
-            conv.conv_type,
-            conv.short_id,
-            cursor,
-            limit,
-        )
-        .await?;
-    Ok(Json(page))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MarkReadReq {
-    conversation_id: String,
-    #[serde(default)]
-    conversation_type: Option<u32>,
-    #[serde(default)]
-    conversation_short_id: Option<String>,
-    read_index: String,
-}
-
-async fn douyin_chat_read(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Json(req): Json<MarkReadReq>,
-) -> Result<Json<Value>, ApiError> {
-    enforce_rate(&state, "douyin_chat_read_user", &user.id, 60, 300_000)?;
-    let conv = parse_conv_params(
-        &req.conversation_id,
-        req.conversation_type,
-        req.conversation_short_id.as_deref(),
-    )?;
-    let read_index = req
-        .read_index
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| ApiError::bad_request("已读位置无效"))?;
-    if read_index == 0 {
-        return Err(ApiError::bad_request("已读位置无效"));
-    }
-    load_connected_account(&state, &user.id).await?;
-    state
-        .douyin
-        .mark_chat_read(
-            &user.id,
-            &conv.id,
-            conv.conv_type,
-            conv.short_id,
-            read_index,
-        )
-        .await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-async fn douyin_disconnect(
-    State(state): State<AppState>,
-    user: AuthUser,
-) -> Result<Json<WorkspaceView>, ApiError> {
+) -> Result<Json<StateSnapshot>, ApiError> {
+    state.douyin.cancel_playwright_login(&user.id).await;
     state
         .db
         .delete_douyin_session(&user.id)
         .await
         .map_err(internal)?;
     state.douyin.cancel_qr(&user.id);
-    state.db.mutate_workspace(&user.id, |ws| {
+    state.db.mutate_state(&user.id, |ws| {
         ws.douyin = None;
         Ok(())
     }).await?;
@@ -1428,33 +1919,8 @@ async fn http_trace(req: Request, next: Next) -> Response {
 
 pub fn app(state: AppState) -> Router {
     let cfg = state.cfg.clone();
-    let api = Router::new()
-        .route("/health", get(health))
-        .route("/auth/register", post(register))
-        .route("/auth/email-code", post(send_email_code))
-        .route("/auth/login", post(login))
-        .route("/auth/logout", post(logout))
-        .route("/auth/password", post(change_password))
-        .route("/auth/account", delete(delete_account))
-        .route("/workspace", get(get_workspace))
-        .route("/workspace/profile", patch(update_profile))
-        .route("/workspace/prefs", patch(update_prefs))
-        .route("/sparks", post(add_spark))
-        .route("/sparks/batch", post(add_sparks))
-        .route("/schedules/{id}", put(save_schedule))
-        .route("/schedules/{id}/toggle", post(toggle_schedule))
-        .route("/schedules/{id}/send", post(send_now))
-        .route("/deliveries/{id}/retry", post(retry_delivery))
-        .route("/douyin/qr", post(douyin_qr_start).delete(douyin_qr_cancel))
-        .route("/douyin/qr/status", get(douyin_qr_status))
-        .route("/douyin/qr/image", get(douyin_qr_image))
-        .route("/douyin/password", post(douyin_password))
-        .route("/douyin/stickers", get(douyin_stickers))
-        .route("/douyin/chats", get(douyin_chats))
-        .route("/douyin/chats/messages", get(douyin_chat_messages))
-        .route("/douyin/chats/read", post(douyin_chat_read))
-        .route("/douyin", delete(douyin_disconnect))
-        .nest("/admin", crate::modules::admin::router())
+    // Every route is registered in `app::routes`.
+    let api = crate::app::routes::api_routes()
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),

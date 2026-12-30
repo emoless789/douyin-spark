@@ -18,6 +18,7 @@ use std::time::Duration;
 pub const SETTINGS_KEY: &str = "email_settings";
 pub const SECRET_MASK: &str = "••••••••";
 pub const PURPOSE_REGISTER: &str = "register";
+pub const PURPOSE_CHANGE_EMAIL: &str = "email_change";
 pub const PURPOSE_TEST: &str = "test";
 
 /// Bundled HTML template for the verification email. Placeholders: `{{subject}}`,

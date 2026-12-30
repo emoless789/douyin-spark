@@ -17,7 +17,7 @@ pub struct StickerMessage {
     pub height: Option<u32>,
 }
 
-/// One item in a schedule's rotation: either a plain text message or a Douyin
+/// The message a schedule sends: either a plain text message or a Douyin
 /// sticker. Text messages serialize as a bare string so existing stored data
 /// and API payloads stay unchanged; stickers serialize as a tagged object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +29,14 @@ pub enum SparkMessage {
 impl SparkMessage {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text(text.into())
+    }
+
+    /// Empty text or a sticker without an id cannot be sent.
+    pub fn is_blank(&self) -> bool {
+        match self {
+            Self::Text(text) => text.trim().is_empty(),
+            Self::Sticker(sticker) => sticker.sticker_id.trim().is_empty(),
+        }
     }
 
     /// Short human-readable form used in delivery logs and admin tables.
@@ -208,22 +216,57 @@ pub struct Spark {
     pub conversation_type: Option<u8>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
     pub id: String,
     pub spark_id: String,
     /// 24-hour `HH:mm` in the server's local timezone.
     pub time: String,
-    /// Day indexes, 0 = Sunday (matches JavaScript `Date#getDay`).
-    pub days: Vec<u8>,
-    pub messages: Vec<SparkMessage>,
+    /// The fixed message sent each day this plan fires.
+    pub message: SparkMessage,
     pub enabled: bool,
-    pub next_index: usize,
     pub created_at: i64,
     /// Only slots strictly after this instant can fire, so re-enabling or
     /// editing never sends retroactively.
     pub enabled_at: i64,
+}
+
+impl<'de> Deserialize<'de> for Schedule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            id: String,
+            spark_id: String,
+            time: String,
+            #[serde(default)]
+            message: Option<SparkMessage>,
+            /// Legacy format: a rotation list plus `nextIndex`. Only the first
+            /// message survives; the rest of the list and the cursor are dropped.
+            #[serde(default)]
+            messages: Vec<SparkMessage>,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            created_at: i64,
+            #[serde(default)]
+            enabled_at: i64,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Schedule {
+            id: wire.id,
+            spark_id: wire.spark_id,
+            time: wire.time,
+            message: wire
+                .message
+                .or_else(|| wire.messages.into_iter().next())
+                .unwrap_or_else(|| SparkMessage::Text(String::new())),
+            enabled: wire.enabled,
+            created_at: wire.created_at,
+            enabled_at: wire.enabled_at,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -244,7 +287,7 @@ pub struct Delivery {
 /// Everything persisted in `users.state_json`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkspaceData {
+pub struct UserState {
     #[serde(default)]
     pub douyin: Option<DouyinAccount>,
     #[serde(default)]
@@ -259,16 +302,18 @@ pub struct WorkspaceData {
     pub started_at: i64,
 }
 
-/// Full workspace payload returned by every workspace/auth mutation.
+/// Full user-state payload returned by every state/auth mutation.
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkspaceView {
+pub struct StateSnapshot {
     pub user: User,
     #[serde(flatten)]
-    pub data: WorkspaceData,
+    pub data: UserState,
+    /// Seconds between the browser's fallback sync polls (admin-tunable).
+    pub fallback_poll_secs: u64,
 }
 
-impl WorkspaceData {
+impl UserState {
     /// Drops contacts that are not bound to a real Douyin conversation (the
     /// seeded unbound friends) together with their plans and delivery records.
     /// Returns how many contacts were removed.
@@ -285,27 +330,14 @@ impl WorkspaceData {
         self.history.retain(|d| kept.contains(&d.spark_id));
         before - self.sparks.len()
     }
-
-    pub fn message_for(&self, schedule: &Schedule, index: Option<usize>) -> Option<SparkMessage> {
-        if schedule.messages.is_empty() {
-            return None;
-        }
-        let idx = index.unwrap_or(schedule.next_index);
-        let len = schedule.messages.len();
-        Some(schedule.messages[idx % len].clone())
-    }
 }
 
-pub fn message_at(schedule: &Schedule) -> Option<SparkMessage> {
-    if schedule.messages.is_empty() {
-        return None;
-    }
-    let len = schedule.messages.len();
-    Some(schedule.messages[schedule.next_index % len].clone())
+pub fn schedule_message(schedule: &Schedule) -> Option<SparkMessage> {
+    Some(schedule.message.clone()).filter(|message| !message.is_blank())
 }
 
 pub const TONES: &[&str] = &["moss", "sky", "clay", "plum", "teal", "stone"];
-pub const METHODS: &[&str] = &["qr", "password", "sms"];
+pub const METHODS: &[&str] = &["qr", "password", "sms", "playwright"];
 
 #[cfg(test)]
 mod tests {
@@ -333,10 +365,8 @@ mod tests {
             id: id.to_string(),
             spark_id: spark_id.to_string(),
             time: "08:00".to_string(),
-            days: vec![0],
-            messages: vec![SparkMessage::text("hi")],
+            message: SparkMessage::text("hi"),
             enabled: true,
-            next_index: 0,
             created_at: 0,
             enabled_at: 0,
         }
@@ -344,7 +374,7 @@ mod tests {
 
     #[test]
     fn prune_keeps_only_real_contacts_and_their_plans_and_history() {
-        let mut ws = WorkspaceData {
+        let mut ws = UserState {
             sparks: vec![spark("unbound", None), spark("real", Some("0:1:1:2"))],
             schedules: vec![plan("p-unbound", "unbound"), plan("p-real", "real")],
             history: vec![
@@ -421,22 +451,36 @@ mod tests {
     }
 
     #[test]
-    fn stored_text_messages_still_load_as_plain_strings() {
+    fn legacy_rotating_messages_load_as_the_first_fixed_message() {
         let raw = r#"{
             "schedules": [{
-                "id": "s1", "sparkId": "p1", "time": "08:00", "days": [1],
+                "id": "s1", "sparkId": "p1", "time": "08:00",
                 "messages": ["旧文案", {"kind":"sticker","stickerId":"1","name":"续火花","url":"https://p11-sign.douyinpic.com/obj/im-resource/x"}],
-                "enabled": true, "nextIndex": 0, "createdAt": 0, "enabledAt": 0
+                "enabled": true, "nextIndex": 1, "createdAt": 0, "enabledAt": 0
             }],
             "history": [{
                 "id": "h1", "scheduleId": "s1", "sparkId": "p1", "message": "旧文案",
                 "status": "sent", "scheduledFor": 0, "sentAt": 0
             }]
         }"#;
-        let ws: WorkspaceData = serde_json::from_str(raw).unwrap();
-        assert_eq!(ws.schedules[0].messages.len(), 2);
-        assert_eq!(ws.schedules[0].messages[0], SparkMessage::Text("旧文案".into()));
-        assert!(matches!(ws.schedules[0].messages[1], SparkMessage::Sticker(_)));
+        let ws: UserState = serde_json::from_str(raw).unwrap();
+        assert_eq!(ws.schedules[0].message, SparkMessage::Text("旧文案".into()));
         assert_eq!(ws.history[0].message, SparkMessage::Text("旧文案".into()));
+        let saved = serde_json::to_value(&ws.schedules[0]).unwrap();
+        assert_eq!(saved["message"], serde_json::json!("旧文案"));
+        assert!(saved.get("messages").is_none());
+        assert!(saved.get("nextIndex").is_none());
+    }
+
+    #[test]
+    fn fixed_message_schedule_deserializes_and_round_trips() {
+        let raw = r#"{
+            "id": "s1", "sparkId": "p1", "time": "08:00",
+            "message": {"kind":"sticker","stickerId":"1","name":"续火花","url":"https://p11-sign.douyinpic.com/obj/im-resource/x"},
+            "enabled": true, "createdAt": 0, "enabledAt": 0
+        }"#;
+        let schedule: Schedule = serde_json::from_str(raw).unwrap();
+        assert!(matches!(schedule.message, SparkMessage::Sticker(_)));
+        assert!(schedule_message(&schedule).is_some());
     }
 }

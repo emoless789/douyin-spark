@@ -1,7 +1,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Local, TimeZone};
 use douyin_fire_backend::config::Config;
 use douyin_fire_backend::domain::models::DouyinAccount;
 use douyin_fire_backend::infrastructure::db::Db;
@@ -32,6 +32,14 @@ fn test_cfg() -> Config {
         scheduler_enabled: false,
         scheduler_interval_secs: 15,
         session_ttl_secs: 3600,
+        playwright_url: "http://127.0.0.1:9".to_string(),
+        playwright_token: None,
+        playwright_auto_start: false,
+        playwright_command: "node".to_string(),
+        playwright_worker_dir: std::env::temp_dir(),
+        playwright_executable: String::new(),
+        playwright_headless: false,
+        playwright_timeout_minutes: 10,
     }
 }
 
@@ -189,7 +197,7 @@ async fn register_user_with_email(state: &AppState, app: &Router, name: &str) ->
 async fn register_login_logout_flow() {
     let (state, app) = test_state().await;
 
-    let (status, _, _) = send(&app, get_req("/api/workspace", None)).await;
+    let (status, _, _) = send(&app, get_req("/api/state", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, _, body) = send(
@@ -273,7 +281,7 @@ async fn register_login_logout_flow() {
     assert_eq!(body["user"]["name"], "Alice");
     let alice_cookie = cookie_from(&headers).expect("alice cookie");
 
-    let (status, _, body) = send(&app, get_req("/api/workspace", Some(&alice_cookie))).await;
+    let (status, _, body) = send(&app, get_req("/api/state", Some(&alice_cookie))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["user"]["email"], "Alice@Example.com");
 
@@ -289,10 +297,10 @@ async fn register_login_logout_flow() {
         .unwrap();
     assert!(cleared.contains("Max-Age=0"), "logout clears cookie: {cleared}");
 
-    let (status, _, _) = send(&app, get_req("/api/workspace", Some(&alice_cookie))).await;
+    let (status, _, _) = send(&app, get_req("/api/state", Some(&alice_cookie))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // Bob's session is unaffected by Alice's logout.
-    let (status, _, _) = send(&app, get_req("/api/workspace", Some(&bob_cookie))).await;
+    let (status, _, _) = send(&app, get_req("/api/state", Some(&bob_cookie))).await;
     assert_eq!(status, StatusCode::OK);
 }
 
@@ -360,9 +368,9 @@ async fn change_password_and_delete_account_flow() {
     assert_eq!(status, StatusCode::OK);
 
     // The session that changed the password survives; the other is revoked.
-    let (status, _, _) = send(&app, get_req("/api/workspace", Some(&first_cookie))).await;
+    let (status, _, _) = send(&app, get_req("/api/state", Some(&first_cookie))).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = send(&app, get_req("/api/workspace", Some(&laptop_cookie))).await;
+    let (status, _, _) = send(&app, get_req("/api/state", Some(&laptop_cookie))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, _, _) = send(
@@ -385,7 +393,7 @@ async fn change_password_and_delete_account_flow() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = send(&app, get_req("/api/workspace", Some(&first_cookie))).await;
+    let (status, _, _) = send(&app, get_req("/api/state", Some(&first_cookie))).await;
     assert_eq!(status, StatusCode::OK);
 
     let (status, headers, _) = send(
@@ -400,7 +408,7 @@ async fn change_password_and_delete_account_flow() {
         .unwrap();
     assert!(cleared.contains("Max-Age=0"), "delete clears cookie: {cleared}");
 
-    let (status, _, _) = send(&app, get_req("/api/workspace", Some(&first_cookie))).await;
+    let (status, _, _) = send(&app, get_req("/api/state", Some(&first_cookie))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _, _) = send(
         &app,
@@ -422,12 +430,12 @@ async fn change_password_and_delete_account_flow() {
 }
 
 #[tokio::test]
-async fn workspace_mutations_on_a_new_account() {
+async fn state_mutations_on_a_new_account() {
     let (state, app) = test_state().await;
     let cookie = register_connected_user(&state, &app, "林夏").await;
 
     // A new account starts with no friends, plans, or history; the Douyin connection is bound by the helper.
-    let (status, _, ws) = send(&app, get_req("/api/workspace", Some(&cookie))).await;
+    let (status, _, ws) = send(&app, get_req("/api/state", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ws["user"]["name"], "林夏");
     assert_eq!(ws["douyin"]["nickname"], "测试抖音");
@@ -440,8 +448,7 @@ async fn workspace_mutations_on_a_new_account() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({"name": "Only A", "douyinId": "dy_only_a", "tone": "moss", "time": "07:00", "days": [1], "messages": ["hi"]}),
+            "/api/sparks/batch", json!({ "sparks": [json!({"name": "Only A", "douyinId": "dy_only_a", "tone": "moss", "time": "07:00", "message": "hi"})] }),
             Some(&cookie),
         ),
     )
@@ -455,27 +462,41 @@ async fn workspace_mutations_on_a_new_account() {
     let spark_id = ws["sparks"][0]["id"].as_str().unwrap().to_string();
     let original_created_at = ws["schedules"][0]["createdAt"].clone();
 
-    // Profile update
+    // Profile update: the display name alone saves without a code.
+    let current_email = ws["user"]["email"].as_str().unwrap().to_string();
     let (status, _, ws) = send(
         &app,
         json_req(
             "PATCH",
-            "/api/workspace/profile",
-            json!({"name": " 新名字 ", "email": "new@example.com"}),
+            "/api/state/profile",
+            json!({"name": " 新名字 ", "email": current_email}),
             Some(&cookie),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ws["user"]["name"], "新名字");
-    assert_eq!(ws["user"]["email"], "new@example.com");
+    // Switching the email needs a code sent to the new address.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/state/profile",
+            json!({"name": "新名字", "email": "new@example.com"}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, _, ws) = send(&app, get_req("/api/state", Some(&cookie))).await;
+    assert_eq!(ws["user"]["email"], current_email.as_str());
 
     // Prefs update
     let (status, _, ws) = send(
         &app,
         json_req(
             "PATCH",
-            "/api/workspace/prefs",
+            "/api/state/prefs",
             json!({"notifyFailure": false}),
             Some(&cookie),
         ),
@@ -495,10 +516,8 @@ async fn workspace_mutations_on_a_new_account() {
                 "id": schedule_id,
                 "sparkId": spark_id,
                 "time": "09:15",
-                "days": [5, 1, 3, 3],
-                "messages": [" 第一条 ", "第二条"],
+                "message": " 第一条 ",
                 "enabled": true,
-                "nextIndex": 2,
                 "createdAt": 1,
                 "enabledAt": 1
             }),
@@ -514,9 +533,9 @@ async fn workspace_mutations_on_a_new_account() {
         .find(|s| s["id"] == schedule_id.as_str())
         .unwrap();
     assert_eq!(saved["time"], "09:15");
-    assert_eq!(saved["days"], json!([1, 3, 5]));
-    assert_eq!(saved["messages"], json!(["第一条", "第二条"]));
-    assert_eq!(saved["nextIndex"], 0);
+    assert_eq!(saved["message"], "第一条");
+    assert!(saved.get("messages").is_none());
+    assert!(saved.get("nextIndex").is_none());
     assert_eq!(saved["createdAt"], original_created_at);
     assert!(saved["enabledAt"].as_i64().unwrap() > 1);
 
@@ -525,7 +544,7 @@ async fn workspace_mutations_on_a_new_account() {
         json_req(
             "PUT",
             schedule_path.as_str(),
-            json!({"time": "25:00", "days": [1], "messages": ["x"], "enabled": true}),
+            json!({"time": "25:00", "message": "x", "enabled": true}),
             Some(&cookie),
         ),
     )
@@ -534,7 +553,7 @@ async fn workspace_mutations_on_a_new_account() {
 
     let (status, _, _) = send(
         &app,
-        json_req("PUT", "/api/schedules/no-such-id", json!({"time": "09:00", "days": [1], "messages": ["x"], "enabled": true}), Some(&cookie)),
+        json_req("PUT", "/api/schedules/no-such-id", json!({"time": "09:00", "message": "x", "enabled": true}), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -559,16 +578,14 @@ async fn workspace_mutations_on_a_new_account() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({
+            "/api/sparks/batch", json!({ "sparks": [json!({
                 "name": "新朋友",
                 "douyinId": "dy_new_0001",
                 "tone": "sky",
                 "time": "20:00",
-                "days": [0, 1, 2, 3, 4, 5, 6],
-                "messages": ["你好呀"],
+                "message": "你好呀",
                 "enabled": true
-            }),
+            })] }),
             Some(&cookie),
         ),
     )
@@ -589,8 +606,7 @@ async fn workspace_mutations_on_a_new_account() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({"name": "新朋友", "douyinId": "dy_other", "tone": "sky", "time": "20:00", "days": [1], "messages": ["hi"]}),
+            "/api/sparks/batch", json!({ "sparks": [json!({"name": "新朋友", "douyinId": "dy_other", "tone": "sky", "time": "20:00", "message": "hi"})] }),
             Some(&cookie),
         ),
     )
@@ -601,18 +617,15 @@ async fn workspace_mutations_on_a_new_account() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({"name": "甲", "douyinId": "dy_a", "tone": "bogus", "time": "20:00", "days": [1], "messages": ["hi"]}),
+            "/api/sparks/batch", json!({ "sparks": [json!({"name": "甲", "douyinId": "dy_a", "tone": "bogus", "time": "20:00", "message": "hi"})] }),
             Some(&cookie),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Send now. With no Douyin session the send is recorded as failed, and the
-    // rotation position stays where it was.
+    // Send now. With no Douyin session the send is recorded as failed.
     let before = ws["history"].as_array().unwrap().len();
-    let next_before = ws["schedules"][0]["nextIndex"].as_u64().unwrap();
     let send_path = format!("/api/schedules/{schedule_id}/send");
     let (status, _, ws) = send(
         &app,
@@ -630,7 +643,7 @@ async fn workspace_mutations_on_a_new_account() {
         .iter()
         .find(|s| s["id"] == schedule_id.as_str())
         .unwrap();
-    assert_eq!(planned["nextIndex"].as_u64().unwrap(), next_before);
+    assert_eq!(planned["message"], "第一条");
 
     // Manual sends may be repeated on the same day (the Sparks page "send now" button),
     // so a second call records another delivery instead of conflicting.
@@ -696,8 +709,8 @@ async fn users_are_isolated() {
     let a = register_connected_user(&state, &app, "Alice").await;
     let b = register_connected_user(&state, &app, "Bob").await;
 
-    let (_, _, ws_a) = send(&app, get_req("/api/workspace", Some(&a))).await;
-    let (_, _, ws_b) = send(&app, get_req("/api/workspace", Some(&b))).await;
+    let (_, _, ws_a) = send(&app, get_req("/api/state", Some(&a))).await;
+    let (_, _, ws_b) = send(&app, get_req("/api/state", Some(&b))).await;
     assert_eq!(ws_a["user"]["name"], "Alice");
     assert_eq!(ws_b["user"]["name"], "Bob");
     assert_eq!(ws_b["sparks"].as_array().unwrap().len(), 0);
@@ -706,15 +719,14 @@ async fn users_are_isolated() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({"name": "Only A", "douyinId": "dy_only_a", "tone": "moss", "time": "07:00", "days": [1], "messages": ["hi"]}),
+            "/api/sparks/batch", json!({ "sparks": [json!({"name": "Only A", "douyinId": "dy_only_a", "tone": "moss", "time": "07:00", "message": "hi"})] }),
             Some(&a),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let (_, _, ws_b_after) = send(&app, get_req("/api/workspace", Some(&b))).await;
+    let (_, _, ws_b_after) = send(&app, get_req("/api/state", Some(&b))).await;
     assert_eq!(ws_b_after["sparks"].as_array().unwrap().len(), 0);
     assert!(
         !ws_b_after["sparks"]
@@ -765,6 +777,644 @@ async fn qr_endpoints_report_missing_signer() {
 }
 
 #[tokio::test]
+async fn sms_login_endpoints_validate_and_report_missing_signer() {
+    let (state, app) = test_state().await;
+    let cookie = register_user(&state, &app, "林夏").await;
+
+    // Malformed phone / code never reaches the signer.
+    let (status, _, body) = send(
+        &app,
+        json_req("POST", "/api/douyin/sms/send_code", json!({"mobile": "12345"}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "请输入 11 位手机号");
+
+    let (status, _, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/login",
+            json!({"mobile": "13800138000", "code": "12ab"}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "请输入 6 位数字验证码");
+
+    // A valid phone with the signer down is a 503, like password login.
+    let (status, _, body) = send(
+        &app,
+        json_req("POST", "/api/douyin/sms/send_code", json!({"mobile": "13800138000"}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body["error"].as_str().unwrap().contains("签名服务"));
+
+    // Submitting a code without requesting one fails locally.
+    let (status, _, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/login",
+            json!({"mobile": "13800138000", "code": "123456"}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "请先获取短信验证码");
+
+    // Unauthenticated callers are rejected.
+    let (status, _, _) = send(
+        &app,
+        json_req("POST", "/api/douyin/sms/send_code", json!({"mobile": "13800138000"}), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[derive(Default)]
+struct SmsFlowLogs {
+    signer_send: Vec<Value>,
+    signer_login: Vec<Value>,
+    upstream_send_bodies: Vec<String>,
+    upstream_login_bodies: Vec<String>,
+    upstream_login_cookies: Vec<String>,
+    account_cookies: Vec<String>,
+}
+
+type SmsFlowMock = Arc<Mutex<SmsFlowLogs>>;
+
+fn cookie_header(headers: &HeaderMap) -> String {
+    headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn with_flow_cookie(
+    mut response: axum::response::Response,
+    cookie: &'static str,
+) -> axum::response::Response {
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        axum::http::HeaderValue::from_static(cookie),
+    );
+    response
+}
+
+async fn mock_sms_signer_send(
+    AxumState(logs): AxumState<SmsFlowMock>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    logs.lock().unwrap().signer_send.push(payload);
+    let host = mock_host(&headers);
+    Json(json!({
+        "url": format!("http://{host}/passport/web/send_code/?signed=1"),
+        "body": "mock-signed-sms-send",
+        "headers": {}
+    }))
+}
+
+async fn mock_sms_signer_login(
+    AxumState(logs): AxumState<SmsFlowMock>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    logs.lock().unwrap().signer_login.push(payload);
+    let host = mock_host(&headers);
+    Json(json!({
+        "url": format!("http://{host}/passport/web/sms_login/?signed=1"),
+        "body": "mock-signed-sms-login",
+        "headers": {}
+    }))
+}
+
+async fn mock_sms_upstream_send(
+    AxumState(logs): AxumState<SmsFlowMock>,
+    body: Bytes,
+) -> axum::response::Response {
+    logs.lock()
+        .unwrap()
+        .upstream_send_bodies
+        .push(String::from_utf8_lossy(&body).into_owned());
+    // Successful primary-login send: no error_code/status_code, and retry_after
+    // is named retry_time. Sending has already happened when this is returned.
+    with_flow_cookie(
+        Json(json!({
+            "data": {
+                "log_id": "mock-log",
+                "mobile": "138****8000",
+                "mobile_ticket": "mock-mobile-ticket",
+                "retry_time": 37
+            },
+            "message": "success"
+        }))
+        .into_response(),
+        "sms_flow=bound-to-send; Path=/",
+    )
+}
+
+async fn mock_sms_upstream_login(
+    AxumState(logs): AxumState<SmsFlowMock>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    {
+        let mut logs = logs.lock().unwrap();
+        logs.upstream_login_bodies
+            .push(String::from_utf8_lossy(&body).into_owned());
+        logs.upstream_login_cookies.push(cookie_header(&headers));
+    }
+    // A successful sms_login reply has the same message-only success shape.
+    with_flow_cookie(
+        Json(json!({ "data": { "user_id": "10001" }, "message": "success" })).into_response(),
+        "sessionid=sid-sms-login; Path=/",
+    )
+}
+
+async fn mock_sms_account_info(
+    AxumState(logs): AxumState<SmsFlowMock>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    logs.lock()
+        .unwrap()
+        .account_cookies
+        .push(cookie_header(&headers));
+    Json(json!({
+        "data": {
+            "user_id": 10001,
+            "user_id_str": "10001",
+            "screen_name": "passport-name",
+            "unique_id": "passport-unique",
+            "avatar_url": "https://p3.example/passport.jpeg"
+        }
+    }))
+}
+
+async fn mock_sms_profile_self() -> Json<Value> {
+    Json(json!({
+        "status_code": 0,
+        "user": {
+            "nickname": "短信登录用户",
+            "unique_id": "dy_sms_mock",
+            "avatar_thumb": { "url_list": ["https://p3.example/profile.jpeg"] }
+        }
+    }))
+}
+
+#[tokio::test]
+async fn sms_code_send_retains_flow_and_login_accepts_success_without_numeric_status() {
+    let logs: SmsFlowMock = Arc::new(Mutex::new(SmsFlowLogs::default()));
+    let mock_url = spawn_router(
+        Router::new()
+            .route("/healthz", ax_get(mock_signer_health))
+            .route("/ticket_guard", ax_get(mock_signer_ticket_guard))
+            .route("/passport/send_code", ax_post(mock_sms_signer_send))
+            .route("/passport/sms_login", ax_post(mock_sms_signer_login))
+            .route("/passport/web/send_code/", ax_post(mock_sms_upstream_send))
+            .route("/passport/web/sms_login/", ax_post(mock_sms_upstream_login))
+            .route("/passport/account/info/v2/", ax_get(mock_sms_account_info))
+            .route("/aweme/v1/web/user/profile/self/", ax_get(mock_sms_profile_self))
+            .with_state(logs.clone()),
+    )
+    .await;
+
+    let mut cfg = test_cfg();
+    cfg.signer_url = mock_url.clone();
+    cfg.douyin_web_base = mock_url;
+    std::fs::write(
+        &cfg.device_path,
+        json!({ "s_v_web_id": "verify_mock_sms", "ttwid": "ttwid-mock-sms" }).to_string(),
+    )
+    .expect("seed mock device");
+    let db = Db::connect_isolated(&test_database_url())
+        .await
+        .expect("connect test database");
+    let state = AppState::new(cfg, db);
+    enable_email_codes(&state).await;
+    let app = api::app(state.clone());
+    let (cookie, email) = register_user_with_email(&state, &app, "短信登录测试").await;
+    let user_id = state
+        .db
+        .find_user_by_email(&email.to_lowercase())
+        .await
+        .unwrap()
+        .expect("registered user")
+        .id;
+
+    let (status, headers, sent) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/send_code",
+            json!({ "mobile": "13800138000" }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={sent}");
+    assert_eq!(sent["ok"], true);
+    assert_eq!(sent["message"], "验证码已发送");
+    assert_eq!(sent["retry_after"], 37);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+
+    let (status, _, login_snapshot) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/login",
+            json!({ "mobile": "13800138000", "code": "123456" }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={login_snapshot}");
+    assert_eq!(login_snapshot["status"], "done");
+    assert_eq!(login_snapshot["account"]["nickname"], "短信登录用户");
+    assert_eq!(login_snapshot["account"]["douyinId"], "dy_sms_mock");
+    assert_eq!(login_snapshot["account"]["method"], "sms");
+    assert_eq!(
+        login_snapshot["account"]["avatar"],
+        "https://p3.example/profile.jpeg"
+    );
+    assert!(
+        state
+            .db
+            .load_douyin_session(&user_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let logs = logs.lock().unwrap();
+    assert_eq!(logs.signer_send.len(), 1);
+    assert_eq!(logs.signer_send[0]["mobile"], "13800138000");
+    assert_eq!(logs.signer_send[0]["fp"], "verify_mock_sms");
+    assert_eq!(logs.upstream_send_bodies, vec!["mock-signed-sms-send"]);
+    assert_eq!(logs.signer_login.len(), 1);
+    assert_eq!(logs.signer_login[0]["mobile"], "13800138000");
+    assert_eq!(logs.signer_login[0]["code"], "123456");
+    assert_eq!(logs.signer_login[0]["fp"], "verify_mock_sms");
+    assert_eq!(logs.upstream_login_bodies, vec!["mock-signed-sms-login"]);
+    assert!(logs.upstream_login_cookies[0].contains("sms_flow=bound-to-send"));
+    assert!(logs.account_cookies[0].contains("sms_flow=bound-to-send"));
+    assert!(logs.account_cookies[0].contains("sessionid=sid-sms-login"));
+}
+
+#[derive(Default)]
+struct SmsVerifyLogs {
+    signer_login: Vec<Value>,
+    signer_sign: Vec<Value>,
+    upstream_send_bodies: Vec<String>,
+    upstream_login_bodies: Vec<String>,
+    upstream_login_cookies: Vec<String>,
+    upstream_validate_bodies: Vec<String>,
+    account_cookies: Vec<String>,
+}
+
+type SmsVerifyMock = Arc<Mutex<SmsVerifyLogs>>;
+
+async fn mock_verify_signer_send(headers: HeaderMap) -> Json<Value> {
+    let host = mock_host(&headers);
+    Json(json!({
+        "url": format!("http://{host}/passport/web/send_code/?signed=1"),
+        "body": "primary-send-body",
+        "headers": {}
+    }))
+}
+
+async fn mock_verify_signer_login(
+    AxumState(logs): AxumState<SmsVerifyMock>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let host = mock_host(&headers);
+    let is_replay = payload.get("replay").is_some();
+    logs.lock().unwrap().signer_login.push(payload);
+    if is_replay {
+        Json(json!({
+            "url": format!("http://{host}/passport/web/sms_login/?replay=1"),
+            "body": "replayed-sms-login-body",
+            "headers": {}
+        }))
+    } else {
+        Json(json!({
+            "url": format!("http://{host}/passport/web/sms_login/?signed=1"),
+            "body": "primary-sms-login-body",
+            "headers": {}
+        }))
+    }
+}
+
+async fn mock_verify_signer_sign(
+    AxumState(logs): AxumState<SmsVerifyMock>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    logs.lock().unwrap().signer_sign.push(payload.clone());
+    let host = mock_host(&headers);
+    let url = payload["url"].as_str().unwrap_or_default();
+    let rest = url
+        .strip_prefix("https://www.douyin.com")
+        .unwrap_or(url);
+    Json(json!({
+        "url": format!("http://{host}{rest}&a_bogus=mock"),
+        "a_bogus": "mock",
+    }))
+}
+
+async fn mock_verify_upstream_send(
+    AxumState(logs): AxumState<SmsVerifyMock>,
+    body: Bytes,
+) -> axum::response::Response {
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let primary = text == "primary-send-body";
+    logs.lock().unwrap().upstream_send_bodies.push(text);
+    if primary {
+        with_flow_cookie(
+            Json(json!({
+                "data": { "mobile": "138****8000", "retry_time": 37 },
+                "message": "success"
+            }))
+            .into_response(),
+            "sms_flow=bound-to-send; Path=/",
+        )
+    } else {
+        Json(json!({
+            "data": { "mobile": "138****8000", "retry_time": 42 },
+            "message": "success"
+        }))
+        .into_response()
+    }
+}
+
+async fn mock_verify_upstream_login(
+    AxumState(logs): AxumState<SmsVerifyMock>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let replay = text == "replayed-sms-login-body";
+    {
+        let mut logs = logs.lock().unwrap();
+        logs.upstream_login_bodies.push(text);
+        logs.upstream_login_cookies.push(cookie_header(&headers));
+    }
+    if replay {
+        with_flow_cookie(
+            Json(json!({
+                "data": { "user_id": "10001" },
+                "message": "success"
+            }))
+            .into_response(),
+            "sessionid=sid-sms-verify; Path=/",
+        )
+    } else {
+        with_flow_cookie(
+            Json(json!({
+                "data": {
+                    "error_code": 2046,
+                    "description": "为保障你的账号安全，请前往抖音APP完成验证后再进行登录",
+                    "verify_ways": [
+                        { "verify_way": "mobile_sms_verify", "mobile": "138****8000" }
+                    ],
+                    "encrypt_uid": "enc-uid-sms",
+                    "common_params": {
+                        "copywriting_key": "self_secondary_verify",
+                        "ies_safety_diversion_tag": "mfa",
+                        "new_verify_flow": ""
+                    },
+                    "event_params": {
+                        "verify_scene": "self_secondary_verify",
+                        "verify_reason": "self_secondary_verify"
+                    },
+                    "biz_params": { "passport_mfa_retry_tag": "1" }
+                },
+                "message": "error"
+            }))
+            .into_response(),
+            "sms_flow=bound-to-send; Path=/",
+        )
+    }
+}
+
+async fn mock_verify_upstream_validate(
+    AxumState(logs): AxumState<SmsVerifyMock>,
+    body: Bytes,
+) -> Json<Value> {
+    logs.lock()
+        .unwrap()
+        .upstream_validate_bodies
+        .push(String::from_utf8_lossy(&body).into_owned());
+    Json(json!({
+        "data": { "ticket": "mock-ticket" },
+        "message": "success"
+    }))
+}
+
+async fn mock_verify_account_info(
+    AxumState(logs): AxumState<SmsVerifyMock>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    logs.lock()
+        .unwrap()
+        .account_cookies
+        .push(cookie_header(&headers));
+    Json(json!({
+        "data": {
+            "user_id": 10001,
+            "user_id_str": "10001",
+            "screen_name": "passport-name",
+            "unique_id": "passport-unique",
+            "avatar_url": "https://p3.example/passport.jpeg"
+        }
+    }))
+}
+
+#[tokio::test]
+async fn sms_login_2046_second_verify_sms_code_then_replays_signed_login() {
+    let logs: SmsVerifyMock = Arc::new(Mutex::new(SmsVerifyLogs::default()));
+    let mock_url = spawn_router(
+        Router::new()
+            .route("/healthz", ax_get(mock_signer_health))
+            .route("/ticket_guard", ax_get(mock_signer_ticket_guard))
+            .route("/ms_token", ax_get(mock_signer_ms_token))
+            .route("/passport/send_code", ax_post(mock_verify_signer_send))
+            .route("/passport/sms_login", ax_post(mock_verify_signer_login))
+            .route("/sign", ax_post(mock_verify_signer_sign))
+            .route("/passport/web/send_code/", ax_post(mock_verify_upstream_send))
+            .route("/passport/web/sms_login/", ax_post(mock_verify_upstream_login))
+            .route("/passport/web/validate_code/", ax_post(mock_verify_upstream_validate))
+            .route("/passport/account/info/v2/", ax_get(mock_verify_account_info))
+            .route("/aweme/v1/web/user/profile/self/", ax_get(mock_sms_profile_self))
+            .with_state(logs.clone()),
+    )
+    .await;
+
+    let mut cfg = test_cfg();
+    cfg.signer_url = mock_url.clone();
+    cfg.douyin_web_base = mock_url;
+    std::fs::write(
+        &cfg.device_path,
+        json!({ "s_v_web_id": "verify_mock_sms", "ttwid": "ttwid-mock-sms" }).to_string(),
+    )
+    .expect("seed mock device");
+    let db = Db::connect_isolated(&test_database_url())
+        .await
+        .expect("connect test database");
+    let state = AppState::new(cfg, db);
+    enable_email_codes(&state).await;
+    let app = api::app(state.clone());
+    let (cookie, email) = register_user_with_email(&state, &app, "短信二次验证测试").await;
+    let user_id = state
+        .db
+        .find_user_by_email(&email.to_lowercase())
+        .await
+        .unwrap()
+        .expect("registered user")
+        .id;
+
+    // 1. Primary login SMS code.
+    let (status, _, sent) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/send_code",
+            json!({ "mobile": "13800138000" }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={sent}");
+    assert_eq!(sent["ok"], true);
+
+    // 2. Submitting it surfaces Douyin's 2046 decision instead of failing.
+    let (status, _, login) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/login",
+            json!({ "mobile": "13800138000", "code": "123456" }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={login}");
+    assert_eq!(login["status"], "verify");
+    assert!(login["description"]
+        .as_str()
+        .unwrap()
+        .contains("请前往抖音APP完成验证"));
+    assert_eq!(login["verify"]["sms_available"], true);
+    assert_eq!(login["verify"]["sms_mobile"], "138****8000");
+    assert_eq!(login["verify"]["qr_available"], true);
+
+    // 3. Secondary SMS verification (lite MFA form).
+    let (status, _, verify_sent) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/verify/send_code",
+            json!({}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={verify_sent}");
+    assert_eq!(verify_sent["ok"], true);
+    assert_eq!(verify_sent["verify_way"], "mobile_sms_verify");
+    assert_eq!(verify_sent["mobile"], "138****8000");
+    assert_eq!(verify_sent["retry_after"], 42);
+
+    let (status, _, validated) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/verify/validate_code",
+            json!({ "code": "653091" }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={validated}");
+    assert_eq!(validated["ok"], true);
+
+    // 4. The status poll replays the signed sms_login request and finishes.
+    let (status, _, done) = send(&app, get_req("/api/douyin/sms/login/status", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK, "body={done}");
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["account"]["nickname"], "短信登录用户");
+    assert_eq!(done["account"]["douyinId"], "dy_sms_mock");
+    assert_eq!(done["account"]["method"], "sms");
+    assert!(state
+        .db
+        .load_douyin_session(&user_id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Repeated status polls stay idempotent.
+    let (status, _, again) = send(&app, get_req("/api/douyin/sms/login/status", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["status"], "done");
+
+    let logs = logs.lock().unwrap();
+    assert_eq!(logs.signer_login.len(), 2);
+    assert_eq!(logs.signer_login[0]["mobile"], "13800138000");
+    assert_eq!(logs.signer_login[0]["code"], "123456");
+    assert!(logs.signer_login[0].get("replay").is_none());
+    let replay = &logs.signer_login[1]["replay"];
+    assert!(replay["url"]
+        .as_str()
+        .unwrap()
+        .contains("/passport/web/sms_login/"));
+    assert_eq!(replay["body"], "primary-sms-login-body");
+    assert_eq!(replay["verify_way"], "mobile_sms_verify");
+    assert_eq!(replay["biz_params"]["passport_mfa_retry_tag"], "1");
+    assert_eq!(
+        logs.upstream_login_bodies,
+        vec!["primary-sms-login-body", "replayed-sms-login-body"]
+    );
+    assert!(logs.upstream_login_cookies[0].contains("sms_flow=bound-to-send"));
+    assert!(logs
+        .account_cookies
+        .last()
+        .unwrap()
+        .contains("sessionid=sid-sms-verify"));
+    assert_eq!(logs.upstream_send_bodies.len(), 2);
+    assert_eq!(logs.upstream_send_bodies[0], "primary-send-body");
+    assert!(logs.upstream_send_bodies[1].contains("type=3737"));
+    assert!(logs.upstream_send_bodies[1].contains("std_verify_way=mobile_sms_verify"));
+    assert_eq!(logs.signer_sign.len(), 2);
+    assert!(logs.signer_sign[0]["url"]
+        .as_str()
+        .unwrap()
+        .contains("/passport/web/send_code/"));
+    assert!(logs.signer_sign[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("type=3737"));
+    assert!(logs.signer_sign[1]["url"]
+        .as_str()
+        .unwrap()
+        .contains("/passport/web/validate_code/"));
+    assert_eq!(logs.upstream_validate_bodies, vec![
+        logs.signer_sign[1]["body"].as_str().unwrap().to_string()
+    ]);
+    assert!(logs.upstream_validate_bodies[0].contains("code=333036353c34"));
+}
+
+#[tokio::test]
 async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
     let (state, app) = test_state().await;
     let cookie = register_connected_user(&state, &app, "林夏").await;
@@ -776,8 +1426,7 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({"name": "Beibei", "douyinId": "dy_bb_0621", "tone": "teal", "time": "09:00", "days": [0, 1, 2, 3, 4, 5, 6], "messages": ["hi"], "enabled": true}),
+            "/api/sparks/batch", json!({ "sparks": [json!({"name": "Beibei", "douyinId": "dy_bb_0621", "tone": "teal", "time": "09:00", "message": "hi", "enabled": true})] }),
             Some(&cookie),
         ),
     )
@@ -795,11 +1444,10 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
         .unwrap()
         .timestamp_millis();
     let now = now_dt.timestamp_millis();
-    let weekday = now_dt.weekday().num_days_from_sunday() as u8;
 
     let (user_id, _) = state
         .db
-        .connected_workspaces()
+        .connected_states()
         .await
         .unwrap()
         .into_iter()
@@ -807,25 +1455,25 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
         .expect("connected user");
     let _ = user_id;
     let user_id = {
-        let ws = state.db.connected_workspaces().await.unwrap();
-        ws.into_iter().next().expect("user with workspace").0
+        let ws = state.db.connected_states().await.unwrap();
+        ws.into_iter().next().expect("user with state").0
     };
     let schedule_id = state
         .db
-        .load_workspace(&user_id)
+        .load_state(&user_id)
         .await
         .unwrap()
         .unwrap()
         .schedules[0]
         .id
         .clone();
-    let ws_before = state.db.load_workspace(&user_id).await.unwrap().unwrap();
+    let ws_before = state.db.load_state(&user_id).await.unwrap().unwrap();
     let history_before = ws_before.history.len();
 
     // Make the schedule due at 20:00 on today's weekday.
     state
         .db
-        .mutate_workspace(&user_id, |ws| {
+        .mutate_state(&user_id, |ws| {
             let schedule = ws
                 .schedules
                 .iter_mut()
@@ -833,7 +1481,6 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
                 .unwrap();
             schedule.enabled = true;
             schedule.time = "20:00".to_string();
-            schedule.days = vec![weekday];
             schedule.enabled_at = slot - 7_200_000;
             Ok(())
         })
@@ -842,13 +1489,13 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
 
     // A tick whose window starts after the slot must not send retroactively.
     scheduler::tick(&state, slot + 1_000, now).await;
-    let ws = state.db.load_workspace(&user_id).await.unwrap().unwrap();
+    let ws = state.db.load_state(&user_id).await.unwrap().unwrap();
     assert_eq!(ws.history.len(), history_before);
 
     // The slot falls inside (since, now] and is processed exactly once.
     let since = slot - 15_000;
     scheduler::tick(&state, since, now).await;
-    let ws = state.db.load_workspace(&user_id).await.unwrap().unwrap();
+    let ws = state.db.load_state(&user_id).await.unwrap().unwrap();
     assert_eq!(ws.history.len(), history_before + 1);
     let new_delivery = ws
         .history
@@ -857,35 +1504,32 @@ async fn scheduler_delivers_due_slot_once_and_never_retroactively() {
         .expect("scheduled delivery");
     assert_eq!(new_delivery.scheduled_for, slot);
     let schedule = ws.schedules.iter().find(|s| s.id == schedule_id).unwrap();
-    // One message in the plan, so rotation wraps back to 0 after the send.
-    assert_eq!(schedule.next_index, 0);
+    assert_eq!(schedule.message.preview(), "hi");
 
     // Running the same tick again must not duplicate that day's delivery.
     scheduler::tick(&state, since, now).await;
-    let ws = state.db.load_workspace(&user_id).await.unwrap().unwrap();
+    let ws = state.db.load_state(&user_id).await.unwrap().unwrap();
     assert_eq!(ws.history.len(), history_before + 1);
 }
 
 #[tokio::test]
-async fn failed_send_without_douyin_session_keeps_rotation() {
+async fn failed_send_without_douyin_session_keeps_message() {
     let (state, app) = test_state().await;
     let cookie = register_connected_user(&state, &app, "林夏").await;
 
-    // A friend with a two-message plan. Sending needs a real Douyin session,
-    // so with none the send is recorded as failed.
+    // A friend with a fixed message. Sending needs a real Douyin session, so
+    // with none the send is recorded as failed.
     let (status, _, ws) = send(
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({"name": "Beibei", "douyinId": "dy_bb_0621", "tone": "teal", "time": "09:00", "days": [0, 1, 2, 3, 4, 5, 6], "messages": ["第一条", "第二条"], "enabled": true}),
+            "/api/sparks/batch", json!({ "sparks": [json!({"name": "Beibei", "douyinId": "dy_bb_0621", "tone": "teal", "time": "09:00", "message": "第一条", "enabled": true})] }),
             Some(&cookie),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let schedule_id = ws["schedules"][0]["id"].as_str().unwrap().to_string();
-    let initial_next = ws["schedules"][0]["nextIndex"].as_u64().unwrap() as usize;
     let send_path = format!("/api/schedules/{schedule_id}/send");
 
     let (status, _, ws) = send(
@@ -897,8 +1541,8 @@ async fn failed_send_without_douyin_session_keeps_rotation() {
     let failed = &ws["history"][0];
     assert_eq!(failed["status"], "failed");
     assert!(failed["error"].as_str().unwrap().contains("会话"));
-    let next_after_failure = ws["schedules"][0]["nextIndex"].as_u64().unwrap() as usize;
-    assert_eq!(next_after_failure, initial_next, "a failed send must not advance rotation");
+    assert_eq!(ws["schedules"][0]["message"], "第一条", "a failed send keeps the fixed message");
+    assert!(ws["schedules"][0].get("messages").is_none());
 }
 
 #[tokio::test]
@@ -953,7 +1597,6 @@ struct MockLogs {
     web_cookies: Vec<String>,
     im_cookies: Vec<String>,
     init_has_cursor: Vec<bool>,
-    read_bodies: Vec<Vec<u8>>,
     send_bodies: Vec<Vec<u8>>,
     report_params: Vec<Value>,
     report_bodies: Vec<String>,
@@ -1306,38 +1949,6 @@ async fn mock_im_init(
         .into_response()
 }
 
-async fn mock_im_messages(body: Bytes) -> AxResponse {
-    let mut out = Vec::new();
-    out.extend(pb_bytes(
-        1,
-        &mock_message(11, 10, 5, 2000, "旧消息", 1_700_000_000_000),
-    ));
-    out.extend(pb_bytes(
-        1,
-        &mock_message(12, 11, 6, 1000, "新消息", 1_700_000_001_000),
-    ));
-    out.extend(pb_uint(2, 900));
-    out.extend(pb_uint(3, 1));
-    let reply = mock_reply(301, 1000, &out);
-    // Sanity: request body carries the conversation id string from the caller.
-    assert!(
-        body.windows(b"0:1:1000:2000".len())
-            .any(|w| w == b"0:1:1000:2000"),
-        "message request should carry conversation id"
-    );
-    (
-        AxStatus::OK,
-        [(header::CONTENT_TYPE, "application/x-protobuf")],
-        reply,
-    )
-        .into_response()
-}
-
-async fn mock_im_read(AxumState(logs): AxumState<Logs>, body: Bytes) -> AxResponse {
-    logs.lock().unwrap().read_bodies.push(body.to_vec());
-    AxStatus::OK.into_response()
-}
-
 async fn mock_web_strategy_config(headers: HeaderMap) -> Json<Value> {
     let has_session = headers
         .get(header::COOKIE)
@@ -1433,14 +2044,16 @@ async fn spawn_douyin_mocks() -> (String, String, String, Logs) {
                 "/aweme/v1/im/consistency/action/report",
                 ax_post(mock_web_action_report),
             )
+            // Profile lookups used when a Playwright browser login imports
+            // its cookies into the stored protocol session.
+            .route("/passport/account/info/v2/", ax_get(mock_pw_account_info))
+            .route("/aweme/v1/web/user/profile/self/", ax_get(mock_pw_profile_self))
             .with_state(logs.clone()),
     )
     .await;
     let imapi = spawn_router(
         Router::new()
             .route("/v1/message/get_message_by_init", ax_post(mock_im_init))
-            .route("/v1/message/get_by_conversation", ax_post(mock_im_messages))
-            .route("/v3/conversation/mark_read", ax_post(mock_im_read))
             .route("/v2/conversation/get_info_list", ax_post(mock_conversation_info_list))
             .with_state(logs.clone()),
     )
@@ -1570,19 +2183,17 @@ async fn send_now_sends_stickers_as_awe_507_messages() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({
+            "/api/sparks/batch", json!({ "sparks": [json!({
                 "name": "表情好友",
                 "douyinId": "2000",
                 "tone": "moss",
                 "time": "09:15",
-                "days": [0, 1, 2, 3, 4, 5, 6],
-                "messages": [sticker],
+                "message": sticker,
                 "enabled": true,
                 "conversationId": "0:1:1000:2000",
                 "conversationShortId": "9007199254740993",
                 "conversationType": 1
-            }),
+            })] }),
             Some(&cookie),
         ),
     )
@@ -1682,7 +2293,7 @@ async fn send_now_sends_stickers_as_awe_507_messages() {
 }
 
 #[tokio::test]
-async fn real_chat_list_messages_and_read_round_trip() {
+async fn real_chat_list_pages_and_resolves_profiles() {
     let (signer, web, imapi, logs) = spawn_douyin_mocks().await;
     let mut cfg = test_cfg();
     cfg.signer_url = signer;
@@ -1749,77 +2360,6 @@ async fn real_chat_list_messages_and_read_round_trip() {
     assert!(web_cookie.contains("s_v_web_id=verify_mock"));
     drop(l);
 
-    // 2) Message history page.
-    let (status, _, body) = send(
-        &app,
-        get_req(
-            "/api/douyin/chats/messages?conversationId=0%3A1%3A1000%3A2000&conversationType=1&conversationShortId=9007199254740993&cursor=0&limit=50",
-            Some(&cookie),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    let msgs = body["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 2);
-    assert_eq!(msgs[0]["text"], "旧消息");
-    assert_eq!(msgs[0]["isMine"], false);
-    assert_eq!(msgs[1]["text"], "新消息");
-    assert_eq!(msgs[1]["isMine"], true);
-    assert_eq!(msgs[1]["index"], "11");
-    assert_eq!(msgs[1]["senderUid"], "1000");
-    assert_eq!(msgs[1]["time"], 1_700_000_001_000i64);
-    assert_eq!(body["nextCursor"], "900");
-    assert_eq!(body["hasMore"], true);
-
-    // 3) Mark read goes to /v3/conversation/mark_read with body field 604.
-    let (status, _, body) = send(
-        &app,
-        json_req(
-            "POST",
-            "/api/douyin/chats/read",
-            json!({
-                "conversationId": "0:1:1000:2000",
-                "conversationType": 1,
-                "conversationShortId": "9007199254740993",
-                "readIndex": "11"
-            }),
-            Some(&cookie),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(body["ok"], true);
-    let read_body = {
-        let l = logs.lock().unwrap();
-        l.read_bodies.last().cloned().expect("mark_read request")
-    };
-    let top = pb_parse(&read_body).unwrap();
-    assert!(matches!(
-        top.iter().find(|(f, _)| *f == 1).map(|(_, v)| *v),
-        Some(PbVal::Varint(2002))
-    ));
-    let rbf = pb_parse(match top.iter().find(|(f, _)| *f == 8) {
-        Some((_, PbVal::Bytes(b))) => *b,
-        _ => panic!("missing body"),
-    })
-    .unwrap();
-    let inner = pb_parse(match rbf.iter().find(|(f, _)| *f == 604) {
-        Some((_, PbVal::Bytes(b))) => *b,
-        _ => panic!("missing body field 604"),
-    })
-    .unwrap();
-    let get_str = |num: u64| match inner.iter().find(|(f, _)| *f == num) {
-        Some((_, PbVal::Bytes(b))) => String::from_utf8_lossy(b).to_string(),
-        other => panic!("field {num} = {other:?}"),
-    };
-    let get_uint = |num: u64| match inner.iter().find(|(f, _)| *f == num) {
-        Some((_, PbVal::Varint(v))) => *v,
-        other => panic!("field {num} = {other:?}"),
-    };
-    assert_eq!(get_str(1), "0:1:1000:2000");
-    assert_eq!(get_uint(2), 9007199254740993);
-    assert_eq!(get_uint(3), 1);
-    assert_eq!(get_uint(4), 11);
 }
 
 #[tokio::test]
@@ -1835,47 +2375,6 @@ async fn chat_endpoints_require_a_connected_douyin_account() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"].as_str().unwrap().contains("请先连接抖音账号"));
 
-    let (status, _, body) = send(
-        &app,
-        get_req(
-            "/api/douyin/chats/messages?conversationId=8888&conversationType=2&conversationShortId=8888",
-            Some(&cookie),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("请先连接抖音账号"));
-
-    let (status, _, body) = send(
-        &app,
-        json_req(
-            "POST",
-            "/api/douyin/chats/read",
-            json!({
-                "conversationId": "8888",
-                "conversationType": 2,
-                "conversationShortId": "8888",
-                "readIndex": "5"
-            }),
-            Some(&cookie),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("请先连接抖音账号"));
-
-    // Validation failures are reported before touching Douyin.
-    let (status, _, body) = send(
-        &app,
-        get_req(
-            "/api/douyin/chats/messages?conversationId=8888&conversationType=2",
-            Some(&cookie),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["error"].as_str().unwrap().contains("会话短 ID"));
-
     let _ = state;
 }
 
@@ -1888,8 +2387,7 @@ async fn add_spark_persists_and_deduplicates_bound_conversation() {
         "douyinId": "2000",
         "tone": "moss",
         "time": "09:15",
-        "days": [1, 2, 3, 4, 5],
-        "messages": ["早呀"],
+        "message": "早呀",
         "enabled": true,
         "conversationId": "0:1:1000:2000",
         "conversationShortId": "9007199254740993",
@@ -1901,7 +2399,7 @@ async fn add_spark_persists_and_deduplicates_bound_conversation() {
     });
     let (status, _, ws) = send(
         &app,
-        json_req("POST", "/api/sparks", payload.clone(), Some(&cookie)),
+        json_req("POST", "/api/sparks/batch", json!({ "sparks": [payload.clone()] }), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "ws={ws}");
@@ -1924,7 +2422,7 @@ async fn add_spark_persists_and_deduplicates_bound_conversation() {
     duplicate["douyinId"] = json!("another");
     let (status, _, body) = send(
         &app,
-        json_req("POST", "/api/sparks", duplicate, Some(&cookie)),
+        json_req("POST", "/api/sparks/batch", json!({ "sparks": [duplicate] }), Some(&cookie)),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1935,18 +2433,16 @@ async fn add_spark_persists_and_deduplicates_bound_conversation() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({
+            "/api/sparks/batch", json!({ "sparks": [json!({
                 "name": "坏会话",
                 "douyinId": "x",
                 "tone": "sky",
                 "time": "09:15",
-                "days": [1],
-                "messages": ["hi"],
+                "message": "hi",
                 "conversationId": "0:1:1000:2000",
                 "conversationShortId": "not-a-number",
                 "conversationType": 1
-            }),
+            })] }),
             Some(&cookie),
         ),
     )
@@ -1964,8 +2460,7 @@ async fn add_sparks_batch_creates_every_friend_atomically() {
             "douyinId": uid,
             "tone": "moss",
             "time": "21:30",
-            "days": [0, 1, 2, 3, 4, 5, 6],
-            "messages": ["晚点聊"],
+            "message": "晚点聊",
             "enabled": true,
             "conversationId": conversation,
             "conversationType": 1
@@ -2008,7 +2503,7 @@ async fn add_sparks_batch_creates_every_friend_atomically() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    let (_, _, ws) = send(&app, json_req("GET", "/api/workspace", json!(null), Some(&cookie))).await;
+    let (_, _, ws) = send(&app, json_req("GET", "/api/state", json!(null), Some(&cookie))).await;
     assert_eq!(ws["sparks"].as_array().unwrap().len(), 2);
 
     // Empty batch is rejected.
@@ -2018,6 +2513,224 @@ async fn add_sparks_batch_creates_every_friend_atomically() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn batch_schedule_and_spark_management() {
+    let (state, app) = test_state().await;
+    let cookie = register_connected_user(&state, &app, "批量管理").await;
+    let entry = |name: &str, uid: &str, conversation: &str| {
+        json!({
+            "name": name,
+            "douyinId": uid,
+            "tone": "moss",
+            "time": "21:30",
+            "message": "晚点聊",
+            "enabled": true,
+            "conversationId": conversation,
+            "conversationType": 1
+        })
+    };
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks/batch",
+            json!({ "sparks": [
+                entry("好友甲", "2001", "0:1:2000:2001"),
+                entry("好友乙", "2002", "0:1:2000:2002"),
+                entry("好友丙", "2003", "0:1:2000:2003")
+            ] }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    let sparks = ws["sparks"].as_array().unwrap().clone();
+    let schedules = ws["schedules"].as_array().unwrap().clone();
+    let schedule_ids: Vec<String> = schedules
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect();
+
+    // Empty id lists are rejected.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/schedules/batch/toggle",
+            json!({ "scheduleIds": [], "enabled": false }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Batch pause two plans; duplicates are ignored and the third stays enabled.
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/schedules/batch/toggle",
+            json!({ "scheduleIds": [schedule_ids[0], schedule_ids[1], schedule_ids[0]], "enabled": false }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    let enabled_of = |ws: &Value, id: &str| {
+        ws["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap()["enabled"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!enabled_of(&ws, &schedule_ids[0]));
+    assert!(!enabled_of(&ws, &schedule_ids[1]));
+    assert!(enabled_of(&ws, &schedule_ids[2]));
+
+    // Unknown ids alone are a 404.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/schedules/batch/toggle",
+            json!({ "scheduleIds": ["schedule-missing"], "enabled": false }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Batch edit time, message and enabled state for two plans.
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/schedules/batch",
+            json!({
+                "scheduleIds": [schedule_ids[0], schedule_ids[1]],
+                "time": "06:45",
+                "message": " 早安 ",
+                "enabled": true
+            }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    for id in &schedule_ids[0..2] {
+        let plan = ws["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(plan["time"], "06:45");
+        assert_eq!(plan["message"], "早安");
+        assert!(plan.get("messages").is_none());
+        assert_eq!(plan["enabled"], true);
+    }
+    let untouched = ws["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == schedule_ids[2].as_str())
+        .unwrap();
+    assert_eq!(untouched["time"], "21:30");
+
+    // Invalid time fails validation before touching any plan.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "PUT",
+            "/api/schedules/batch",
+            json!({
+                "scheduleIds": [schedule_ids[0]],
+                "time": "25:99",
+                "message": "你好",
+                "enabled": true
+            }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Batch send records one attempt per plan; without a Douyin session every
+    // send fails and the response reports each result.
+    let history_before = ws["history"].as_array().unwrap().len();
+    let (status, _, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/schedules/batch/send",
+            json!({ "scheduleIds": [schedule_ids[0], schedule_ids[1]] }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result["status"], "failed");
+        assert!(result["name"].as_str().is_some_and(|n| !n.is_empty()));
+        assert!(result["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+    let ws = &body["state"];
+    assert_eq!(ws["history"].as_array().unwrap().len(), history_before + 2);
+    for id in &schedule_ids[0..2] {
+        let plan = ws["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(plan["message"], "早安");
+    }
+
+    // Deleting a friend removes the spark, its plan and its delivery history.
+    let removed_spark = sparks[0]["id"].as_str().unwrap().to_string();
+    let removed_schedule = schedule_ids[0].clone();
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks/batch/delete",
+            json!({ "sparkIds": [removed_spark] }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    assert_eq!(ws["sparks"].as_array().unwrap().len(), 2);
+    assert!(
+        ws["sparks"].as_array().unwrap().iter().all(|s| s["id"] != removed_spark.as_str())
+    );
+    assert!(
+        ws["schedules"].as_array().unwrap().iter().all(|s| s["id"] != removed_schedule.as_str())
+    );
+    assert!(
+        ws["history"].as_array().unwrap().iter().all(|d| d["sparkId"] != removed_spark.as_str())
+    );
+    // The other friend's failed delivery stays in history.
+    assert_eq!(ws["history"].as_array().unwrap().len(), 1);
+
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks/batch/delete",
+            json!({ "sparkIds": ["spark-missing"] }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2034,22 +2747,20 @@ async fn stickers_persist_in_schedules_and_bad_links_are_rejected() {
         &app,
         json_req(
             "POST",
-            "/api/sparks",
-            json!({
+            "/api/sparks/batch", json!({ "sparks": [json!({
                 "name": "表情好友",
                 "douyinId": "3000",
                 "tone": "moss",
                 "time": "09:15",
-                "days": [1],
-                "messages": ["文字", sticker],
+                "message": "文字",
                 "enabled": true
-            }),
+            })] }),
             Some(&cookie),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "ws={ws}");
-    assert_eq!(ws["schedules"][0]["messages"], json!(["文字", sticker]));
+    assert_eq!(ws["schedules"][0]["message"], "文字");
     let schedule_id = ws["schedules"][0]["id"].as_str().unwrap().to_string();
 
     let (status, _, ws) = send(
@@ -2057,13 +2768,13 @@ async fn stickers_persist_in_schedules_and_bad_links_are_rejected() {
         json_req(
             "PUT",
             &format!("/api/schedules/{schedule_id}"),
-            json!({"time": "10:00", "days": [2], "messages": [sticker], "enabled": true}),
+            json!({"time": "10:00", "message": sticker, "enabled": true}),
             Some(&cookie),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "ws={ws}");
-    assert_eq!(ws["schedules"][0]["messages"], json!([sticker]));
+    assert_eq!(ws["schedules"][0]["message"], sticker);
 
     let (status, _, body) = send(
         &app,
@@ -2072,13 +2783,12 @@ async fn stickers_persist_in_schedules_and_bad_links_are_rejected() {
             &format!("/api/schedules/{schedule_id}"),
             json!({
                 "time": "10:00",
-                "days": [2],
-                "messages": [{
+                "message": {
                     "kind": "sticker",
                     "stickerId": "1",
                     "name": "坏链接",
                     "url": "https://evil.example/obj/im-resource/x"
-                }],
+                },
                 "enabled": true
             }),
             Some(&cookie),
@@ -2118,12 +2828,619 @@ async fn error_messages_follow_accept_language() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"], "Endpoint not found");
 
-    let (status, _, body) = send(&app, english_req("/api/workspace")).await;
+    let (status, _, body) = send(&app, english_req("/api/state")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "Please sign in first");
 
     // Without the header the same error stays in Chinese.
-    let (status, _, body) = send(&app, get_req("/api/workspace", None)).await;
+    let (status, _, body) = send(&app, get_req("/api/state", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "请先登录");
+}
+
+/// Reads frames from an SSE body until an event named `expected` arrives.
+async fn next_sse_event(body: &mut Body, expected: &str) -> String {
+    let mut buffer = String::new();
+    let marker = format!("event: {expected}");
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+            .await
+            .expect("sse event timed out")
+            .expect("sse stream closed early")
+            .expect("sse frame error");
+        if let Ok(bytes) = frame.into_data() {
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            if buffer.contains(&marker) {
+                return buffer;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_stream_pushes_state_and_session_notices() {
+    let (state, app) = test_state().await;
+
+    // The stream requires a signed-in session.
+    let (status, _, _) = send(&app, get_req("/api/events", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (cookie, email) = register_user_with_email(&state, &app, "sse-owner").await;
+    let (other_cookie, _) = register_user_with_email(&state, &app, "sse-other").await;
+    let user_id = state
+        .db
+        .find_user_by_email(&email.to_lowercase())
+        .await
+        .unwrap()
+        .expect("user row")
+        .id;
+
+    let res = app
+        .clone()
+        .oneshot(get_req("/api/events", Some(&cookie)))
+        .await
+        .expect("open events stream");
+    assert_eq!(res.status(), StatusCode::OK);
+    let content_type = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "unexpected content-type: {content_type}"
+    );
+    let mut stream_body = res.into_body();
+
+    // Another user's mutation must not reach this stream.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/state/prefs",
+            json!({ "notifyFailure": false }),
+            Some(&other_cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let leaked =
+        tokio::time::timeout(std::time::Duration::from_millis(300), stream_body.frame()).await;
+    assert!(leaked.is_err(), "another user's change leaked into this stream");
+
+    // A state mutation by this user reaches its stream.
+    let (status, _, _) = send(
+        &app,
+        json_req(
+            "PATCH",
+            "/api/state/prefs",
+            json!({ "notifyFailure": false }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let event = next_sse_event(&mut stream_body, "state").await;
+    assert!(event.contains("data: changed"), "unexpected event: {event}");
+
+    // Revoking every session pushes a `session` event on the open stream.
+    let revoked = state.db.revoke_user_sessions(&user_id).await.unwrap();
+    assert!(revoked >= 1);
+    let event = next_sse_event(&mut stream_body, "session").await;
+    assert!(event.contains("data: ended"), "unexpected event: {event}");
+}
+
+// ---------------------------------------------------------------------------
+// Playwright browser login (mock worker)
+// ---------------------------------------------------------------------------
+
+use axum::extract::Query as AxQuery;
+use douyin_fire_backend::app::settings::{
+    LoginMethods, RuntimeSettings, SETTINGS_KEY as RUNTIME_SETTINGS_KEY,
+};
+use std::collections::HashMap as StdHashMap;
+
+#[derive(Default)]
+struct PwMockLogs {
+    start_options: Vec<Value>,
+    deletes: Vec<Option<i64>>,
+    auth_headers: Vec<String>,
+}
+
+struct PwMock {
+    logs: Mutex<PwMockLogs>,
+    session: Mutex<Value>,
+    started_at: Mutex<i64>,
+}
+
+type PwMockHandle = Arc<PwMock>;
+
+impl PwMock {
+    fn new() -> PwMockHandle {
+        Arc::new(PwMock {
+            logs: Mutex::new(PwMockLogs::default()),
+            session: Mutex::new(Value::Null),
+            started_at: Mutex::new(1_800_000_000_000),
+        })
+    }
+
+    /// Simulates the user finishing sign-in in the browser window.
+    fn complete(&self, cookies: Value, domains: Value) {
+        let started_at = *self.started_at.lock().unwrap();
+        *self.session.lock().unwrap() = json!({
+            "status": "done",
+            "description": "",
+            "startedAt": started_at,
+            "finishedAt": started_at + 1000,
+            "cookies": cookies,
+            "cookieDomains": domains,
+            "account": null,
+        });
+    }
+}
+
+async fn mock_pw_health() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "service": "douyin-fire-playwright",
+        "playwright": true,
+        "browser": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "error": "",
+    }))
+}
+
+async fn mock_pw_start(
+    AxumState(mock): AxumState<PwMockHandle>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    {
+        let mut logs = mock.logs.lock().unwrap();
+        logs.start_options.push(body["options"].clone());
+        if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+            logs.auth_headers.push(auth.to_string());
+        }
+    }
+    let started_at = {
+        let mut at = mock.started_at.lock().unwrap();
+        *at += 1000;
+        *at
+    };
+    let snapshot = json!({
+        "status": "waiting",
+        "description": "请在打开的浏览器窗口中完成抖音登录（扫码或验证码）",
+        "startedAt": started_at,
+        "finishedAt": null,
+        "cookies": [],
+        "cookieDomains": {},
+        "account": null,
+    });
+    *mock.session.lock().unwrap() = snapshot.clone();
+    Json(snapshot)
+}
+
+async fn mock_pw_get(AxumState(mock): AxumState<PwMockHandle>) -> (AxStatus, Json<Value>) {
+    let snapshot = mock.session.lock().unwrap().clone();
+    if snapshot.is_null() {
+        (
+            AxStatus::NOT_FOUND,
+            Json(json!({ "error": "没有进行中的浏览器登录" })),
+        )
+    } else {
+        (AxStatus::OK, Json(snapshot))
+    }
+}
+
+async fn mock_pw_delete(
+    AxumState(mock): AxumState<PwMockHandle>,
+    AxQuery(query): AxQuery<StdHashMap<String, String>>,
+) -> Json<Value> {
+    let expected = query.get("startedAt").and_then(|v| v.parse::<i64>().ok());
+    mock.logs.lock().unwrap().deletes.push(expected);
+    let mut session = mock.session.lock().unwrap();
+    let current_started = session["startedAt"].as_i64();
+    if !session.is_null() && (expected.is_none() || expected == current_started) {
+        *session = Value::Null;
+    }
+    Json(json!({ "ok": true }))
+}
+
+async fn spawn_pw_mock() -> (String, PwMockHandle) {
+    let mock = PwMock::new();
+    let url = spawn_router(
+        Router::new()
+            .route("/healthz", ax_get(mock_pw_health))
+            .route(
+                "/session",
+                ax_get(mock_pw_get)
+                    .post(mock_pw_start)
+                    .delete(mock_pw_delete),
+            )
+            .with_state(mock.clone()),
+    )
+    .await;
+    (url, mock)
+}
+
+async fn mock_pw_account_info() -> Json<Value> {
+    Json(json!({
+        "data": {
+            "user_id": 1000,
+            "user_id_str": "1000",
+            "screen_name": "passport-pw",
+            "unique_id": "passport-pw-id",
+            "avatar_url": "https://p3.example/passport-pw.jpeg"
+        }
+    }))
+}
+
+async fn mock_pw_profile_self() -> Json<Value> {
+    Json(json!({
+        "status_code": 0,
+        "user": {
+            "nickname": "浏览器登录用户",
+            "unique_id": "dy_pw_mock",
+            "avatar_thumb": { "url_list": ["https://p3.example/pw.jpeg"] }
+        }
+    }))
+}
+
+#[tokio::test]
+async fn playwright_login_imports_cookies_and_im_send_stays_protocol() {
+    let (signer, web, imapi, logs) = spawn_douyin_mocks().await;
+    let (pw_url, pw) = spawn_pw_mock().await;
+    let mut cfg = test_cfg();
+    cfg.signer_url = signer;
+    cfg.douyin_web_base = web;
+    cfg.douyin_imapi_base = imapi;
+    cfg.playwright_url = pw_url;
+    cfg.playwright_token = Some("pw-secret".to_string());
+    let db = Db::connect_isolated(&test_database_url()).await.unwrap();
+    let state = AppState::new(cfg, db);
+    let app = api::app(state.clone());
+    enable_email_codes(&state).await;
+    let (cookie, email) = register_user_with_email(&state, &app, "浏览器用户").await;
+    let user_id = state
+        .db
+        .find_user_by_email(&email.to_lowercase())
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    // Health advertises the enabled sign-in methods and the ready browser worker.
+    let (status, _, health) = send(&app, get_req("/api/health", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        health["loginMethods"],
+        json!({ "qr": true, "password": true, "sms": true, "playwright": true })
+    );
+    assert_eq!(health["playwright"]["ready"], true);
+    assert_eq!(
+        health["playwright"]["browser"],
+        "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    );
+
+    // 1) Start opens a browser window on the worker with the admin-tunable options.
+    let (status, headers, snap) = send(
+        &app,
+        json_req("POST", "/api/douyin/playwright", json!({}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "snap={snap}");
+    assert_eq!(snap["status"], "waiting");
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    {
+        let l = pw.logs.lock().unwrap();
+        assert_eq!(l.auth_headers, vec!["Bearer pw-secret".to_string()]);
+        assert_eq!(
+            l.start_options[0],
+            json!({ "executable": "", "headless": false, "timeoutMinutes": 10 })
+        );
+    }
+
+    // Starting again while the same browser session is open is idempotent.
+    let (status, _, again) = send(
+        &app,
+        json_req("POST", "/api/douyin/playwright", json!({}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["status"], "waiting");
+    assert_eq!(pw.logs.lock().unwrap().start_options.len(), 1);
+
+    // Polling while the user is still signing in reports waiting.
+    let (status, _, waiting) =
+        send(&app, get_req("/api/douyin/playwright/status", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(waiting["status"], "waiting");
+    assert!(waiting.get("account").is_none());
+
+    // 2) The user finishes signing in: the worker reports cookies and the
+    //    backend imports them into the standard protocol session store.
+    pw.complete(
+        json!([
+            { "name": "sessionid", "value": "sid-pw-browser" },
+            { "name": "sessionid_ss", "value": "sid-pw-browser-ss" },
+            { "name": "ttwid", "value": "ttwid-pw-browser" },
+            { "name": "s_v_web_id", "value": "verify_pw_browser" },
+            { "name": "msToken", "value": "ms-pw-browser" }
+        ]),
+        json!({
+            "sessionid": ".douyin.com",
+            "sessionid_ss": ".douyin.com",
+            "ttwid": ".douyin.com",
+            "s_v_web_id": "www.douyin.com",
+            "msToken": ".douyin.com"
+        }),
+    );
+    let (status, _, done) =
+        send(&app, get_req("/api/douyin/playwright/status", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK, "done={done}");
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["account"]["nickname"], "浏览器登录用户");
+    assert_eq!(done["account"]["douyinId"], "dy_pw_mock");
+    assert_eq!(done["account"]["method"], "playwright");
+    assert_eq!(done["account"]["avatar"], "https://p3.example/pw.jpeg");
+    // The browser window is closed once the session is imported.
+    assert!(pw
+        .logs
+        .lock()
+        .unwrap()
+        .deletes
+        .contains(&Some(1_800_000_001_000)));
+
+    // Stored session matches the standard protocol session shape.
+    let row = state
+        .db
+        .load_douyin_session(&user_id)
+        .await
+        .unwrap()
+        .expect("session row");
+    assert_eq!(row.session.cookies["sessionid"], "sid-pw-browser");
+    assert_eq!(row.session.cookies["s_v_web_id"], "verify_pw_browser");
+    assert_eq!(row.session.cookie_domains["sessionid"], "douyin.com");
+    assert_eq!(row.session.cookie_domains["s_v_web_id"], "www.douyin.com");
+    assert!(row.device_json.contains("verify_pw_browser"));
+
+    let (status, _, ws) = send(&app, get_req("/api/state", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ws["douyin"]["method"], "playwright");
+
+    // Repeated polls stay idempotent: cached account, no second import.
+    let (status, _, again) =
+        send(&app, get_req("/api/douyin/playwright/status", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["status"], "done");
+    assert_eq!(again["account"]["douyinId"], "dy_pw_mock");
+    assert_eq!(
+        state
+            .db
+            .load_douyin_session(&user_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at,
+        row.updated_at
+    );
+
+    // 3) IM sending still runs over the protocol path with the imported session.
+    let (status, _, ws) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/sparks/batch",
+            json!({ "sparks": [json!({
+                "name": "好友",
+                "douyinId": "2000",
+                "tone": "moss",
+                "time": "09:15",
+                "message": "早上好",
+                "enabled": true,
+                "conversationId": "0:1:1000:2000",
+                "conversationShortId": "9007199254740993",
+                "conversationType": 1
+            })] }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws={ws}");
+    let schedule_id = ws["schedules"][0]["id"].as_str().unwrap().to_string();
+    let (status, _, sent) = send(
+        &app,
+        json_req(
+            "POST",
+            &format!("/api/schedules/{schedule_id}/send"),
+            json!({}),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "sent={sent}");
+    assert_eq!(sent["history"][0]["status"], "sent");
+    let l = logs.lock().unwrap();
+    assert_eq!(l.events, vec!["report".to_string(), "send".to_string()]);
+    let report_cookie = l.report_headers[0]
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        report_cookie.contains("sessionid=sid-pw-browser"),
+        "report cookie={report_cookie}"
+    );
+    assert!(
+        report_cookie.contains("s_v_web_id=verify_pw_browser"),
+        "report cookie={report_cookie}"
+    );
+}
+
+#[tokio::test]
+async fn playwright_session_is_replaced_when_another_browser_starts() {
+    let (signer, web, imapi, _logs) = spawn_douyin_mocks().await;
+    let (pw_url, pw) = spawn_pw_mock().await;
+    let mut cfg = test_cfg();
+    cfg.signer_url = signer;
+    cfg.douyin_web_base = web;
+    cfg.douyin_imapi_base = imapi;
+    cfg.playwright_url = pw_url;
+    let db = Db::connect_isolated(&test_database_url()).await.unwrap();
+    let state = AppState::new(cfg, db);
+    let app = api::app(state.clone());
+    enable_email_codes(&state).await;
+    let (cookie_a, _) = register_user_with_email(&state, &app, "用户甲").await;
+    let (cookie_b, _) = register_user_with_email(&state, &app, "用户乙").await;
+
+    let (status, _, snap_a) = send(
+        &app,
+        json_req("POST", "/api/douyin/playwright", json!({}), Some(&cookie_a)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snap_a["status"], "waiting");
+
+    // A still owns the open browser window.
+    let (status, _, s) = send(&app, get_req("/api/douyin/playwright/status", Some(&cookie_a))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s["status"], "waiting");
+
+    // B starts a new browser: the shared worker replaces A's session.
+    let (status, _, snap_b) = send(
+        &app,
+        json_req("POST", "/api/douyin/playwright", json!({}), Some(&cookie_b)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snap_b["status"], "waiting");
+
+    // A can no longer read B's session (no cross-user cookie leak).
+    let (status, _, s) = send(&app, get_req("/api/douyin/playwright/status", Some(&cookie_a))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s["status"], "replaced");
+    assert!(s.get("account").is_none());
+    let (status, _, _) = send(&app, get_req("/api/douyin/playwright/status", Some(&cookie_a))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // B still sees its own waiting session, then cancels it.
+    let (status, _, s) = send(&app, get_req("/api/douyin/playwright/status", Some(&cookie_b))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s["status"], "waiting");
+    let (status, _, _) = send(
+        &app,
+        json_req("DELETE", "/api/douyin/playwright", json!({}), Some(&cookie_b)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&app, get_req("/api/douyin/playwright/status", Some(&cookie_b))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        pw.logs.lock().unwrap().deletes.clone(),
+        vec![Some(1_800_000_002_000)]
+    );
+}
+
+#[tokio::test]
+async fn login_methods_follow_admin_settings_and_report_missing_worker() {
+    let (state, app) = test_state().await;
+    let cookie = register_user(&state, &app, "开关测试").await;
+
+    // Worker not running and auto-start off: health is honest, start is 503.
+    let (_, _, health) = send(&app, get_req("/api/health", None)).await;
+    assert_eq!(health["playwright"]["ready"], false);
+    assert_eq!(health["playwright"]["worker"], false);
+    let (status, _, body) = send(
+        &app,
+        json_req("POST", "/api/douyin/playwright", json!({}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+    assert!(body["error"].as_str().unwrap().contains("浏览器登录服务不可用"));
+
+    // Admin turns off QR, SMS and Playwright; password stays enabled.
+    let settings = RuntimeSettings {
+        login_methods: LoginMethods {
+            qr: false,
+            password: true,
+            sms: false,
+            playwright: false,
+        },
+        ..RuntimeSettings::default()
+    };
+    state
+        .db
+        .put_setting(
+            RUNTIME_SETTINGS_KEY,
+            &serde_json::to_string(&settings).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let (_, _, health) = send(&app, get_req("/api/health", None)).await;
+    assert_eq!(
+        health["loginMethods"],
+        json!({ "qr": false, "password": true, "sms": false, "playwright": false })
+    );
+
+    let (status, _, body) = send(
+        &app,
+        json_req("POST", "/api/douyin/qr", json!({}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "扫码登录已在管理后台关闭，请改用其他登录方式");
+
+    let (status, _, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/sms/send_code",
+            json!({ "mobile": "13800138000" }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("短信验证码登录已在管理后台关闭"));
+
+    let (status, _, body) = send(
+        &app,
+        json_req("POST", "/api/douyin/playwright", json!({}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "浏览器登录已在管理后台关闭，请改用其他登录方式");
+
+    // Password is still allowed through the gate (it reaches validation).
+    let (status, _, body) = send(
+        &app,
+        json_req(
+            "POST",
+            "/api/douyin/password",
+            json!({ "account": "  ", "password": "x" }),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "请输入抖音账号");
+
+    // Playwright status / cancel without an active flow.
+    let (status, _, _) = send(&app, get_req("/api/douyin/playwright/status", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, body) = send(
+        &app,
+        json_req("DELETE", "/api/douyin/playwright", json!({}), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
 }

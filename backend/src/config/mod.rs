@@ -21,6 +21,7 @@ pub struct FileConfig {
     pub storage: StorageSection,
     pub log: LogSection,
     pub probe: ProbeSection,
+    pub playwright: PlaywrightSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +118,40 @@ pub struct ProbeSection {
     pub dry_run: bool,
 }
 
+/// Settings of the Playwright login worker (`playwright-worker/`). Every key
+/// is optional. `url`, `auto_start`, `command` and `worker_dir` are read by
+/// the backend; `host`, `port`, `token`, `profile_dir`, `executable`,
+/// `headless` and `timeout_minutes` are read by the worker process itself.
+/// The browser options (`executable`, `headless`, `timeout_minutes`) are only
+/// initial defaults: an administrator can override them at runtime in the
+/// admin console.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PlaywrightSection {
+    /// Base URL the backend uses to reach the login worker.
+    pub url: Option<String>,
+    /// Address the worker listens on.
+    pub host: Option<String>,
+    /// Port the worker listens on.
+    pub port: Option<u16>,
+    /// Bearer token shared between backend and worker. Empty disables auth.
+    pub token: Option<String>,
+    /// Chromium profile directory used by the worker's persistent context.
+    pub profile_dir: Option<PathBuf>,
+    /// Start the worker automatically when it is not reachable.
+    pub auto_start: Option<bool>,
+    /// Executable used to launch the worker (default `node`).
+    pub command: Option<String>,
+    /// Directory of the worker (`package.json` / `src/main.js`).
+    pub worker_dir: Option<PathBuf>,
+    /// Default browser executable. Empty auto-detects Chrome / Edge.
+    pub executable: Option<String>,
+    /// Run the browser headless. Default false: the user signs in by hand.
+    pub headless: Option<bool>,
+    /// How long one browser sign-in may take, in minutes.
+    pub timeout_minutes: Option<u64>,
+}
+
 /// Runtime configuration, read once at startup from `config.yml`.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -136,6 +171,14 @@ pub struct Config {
     pub scheduler_enabled: bool,
     pub scheduler_interval_secs: u64,
     pub session_ttl_secs: i64,
+    pub playwright_url: String,
+    pub playwright_token: Option<String>,
+    pub playwright_auto_start: bool,
+    pub playwright_command: String,
+    pub playwright_worker_dir: PathBuf,
+    pub playwright_executable: String,
+    pub playwright_headless: bool,
+    pub playwright_timeout_minutes: u64,
 }
 
 /// Reads `config.yml` from the working directory. A missing or empty file is
@@ -229,6 +272,29 @@ impl Config {
             scheduler_enabled: file.scheduler.enabled.unwrap_or(true),
             scheduler_interval_secs: file.scheduler.interval_secs.filter(|v| *v >= 1).unwrap_or(15),
             session_ttl_secs: session_ttl_days * 86_400,
+            playwright_url: base_url(file.playwright.url.as_deref(), "http://127.0.0.1:8791"),
+            playwright_token: trimmed(file.playwright.token.as_deref()),
+            playwright_auto_start: file.playwright.auto_start.unwrap_or(true),
+            playwright_command: trimmed(file.playwright.command.as_deref())
+                .unwrap_or_else(|| "node".to_string()),
+            playwright_worker_dir: file
+                .playwright
+                .worker_dir
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| {
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("..")
+                        .join("playwright-worker")
+                }),
+            playwright_executable: trimmed(file.playwright.executable.as_deref())
+                .unwrap_or_default(),
+            playwright_headless: file.playwright.headless.unwrap_or(false),
+            playwright_timeout_minutes: file
+                .playwright
+                .timeout_minutes
+                .filter(|v| (1..=60).contains(v))
+                .unwrap_or(10),
         })
     }
 }
@@ -280,6 +346,14 @@ mod tests {
         assert!(!cfg.cookie_secure);
         assert_eq!(cfg.scheduler_interval_secs, 15);
         assert_eq!(cfg.session_ttl_secs, 30 * 86_400);
+        assert_eq!(cfg.playwright_url, "http://127.0.0.1:8791");
+        assert!(cfg.playwright_token.is_none());
+        assert!(cfg.playwright_auto_start);
+        assert_eq!(cfg.playwright_command, "node");
+        assert!(cfg.playwright_worker_dir.ends_with("playwright-worker"));
+        assert!(cfg.playwright_executable.is_empty());
+        assert!(!cfg.playwright_headless);
+        assert_eq!(cfg.playwright_timeout_minutes, 10);
     }
 
     #[test]
@@ -290,7 +364,8 @@ mod tests {
              douyin:\n  web_base: \"https://web.example/\"\n  imapi_base: \"https://im.example\"\n  im_report_access_key: \" page-key \"\n\
              signer:\n  url: \"http://sig:9999/\"\n  token: \" secret \"\n\
              scheduler:\n  enabled: false\n  interval_secs: 30\n\
-             storage:\n  device_path: \"/var/spark/device.json\"\n",
+             storage:\n  device_path: \"/var/spark/device.json\"\n\
+             playwright:\n  url: \"http://pw:9001/\"\n  token: \" pw-secret \"\n  auto_start: false\n  command: \"/usr/bin/node\"\n  worker_dir: \"/opt/pw\"\n  executable: \"/usr/bin/chromium\"\n  headless: true\n  timeout_minutes: 5\n",
         );
         let cfg = Config::from_file(&file).unwrap();
         assert_eq!(cfg.bind_addr, "0.0.0.0:9000");
@@ -305,5 +380,13 @@ mod tests {
         assert!(!cfg.scheduler_enabled);
         assert_eq!(cfg.scheduler_interval_secs, 30);
         assert_eq!(cfg.device_path, PathBuf::from("/var/spark/device.json"));
+        assert_eq!(cfg.playwright_url, "http://pw:9001");
+        assert_eq!(cfg.playwright_token.as_deref(), Some("pw-secret"));
+        assert!(!cfg.playwright_auto_start);
+        assert_eq!(cfg.playwright_command, "/usr/bin/node");
+        assert_eq!(cfg.playwright_worker_dir, PathBuf::from("/opt/pw"));
+        assert_eq!(cfg.playwright_executable, "/usr/bin/chromium");
+        assert!(cfg.playwright_headless);
+        assert_eq!(cfg.playwright_timeout_minutes, 5);
     }
 }

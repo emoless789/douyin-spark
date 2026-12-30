@@ -1,7 +1,7 @@
 //! Queries behind the admin console: admin sessions, audit log, settings,
 //! email verification codes, and aggregate statistics.
 
-use crate::infrastructure::db::Db;
+use crate::infrastructure::db::{Db, NoticeKind};
 use serde::Serialize;
 
 /// Send-attempt counts for a time window.
@@ -35,21 +35,69 @@ pub enum CodeCheck {
 
 pub const MAX_CODE_ATTEMPTS: i32 = 5;
 
-/// `(id, name, email, disabled, created_at, last_login_at, state_json,
-/// has_cookies, today_total, today_sent, today_failed)`
-pub type UserListRow = (
-    String,
-    String,
-    String,
-    bool,
-    i64,
-    Option<i64>,
-    String,
-    bool,
-    i64,
-    i64,
-    i64,
-);
+#[derive(Debug, sqlx::FromRow)]
+pub struct UserListRow {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub disabled: bool,
+    pub created_at: i64,
+    pub last_login_at: Option<i64>,
+    pub state_json: String,
+    pub has_cookies: bool,
+    pub today_total: i64,
+    pub today_sent: i64,
+    pub today_failed: i64,
+    pub all_total: i64,
+    pub all_sent: i64,
+    pub all_failed: i64,
+    pub last_delivery_at: Option<i64>,
+    pub active_sessions: i64,
+    pub douyin_session_updated_at: Option<i64>,
+}
+
+/// One schedule across all users, flattened for the admin console.
+#[derive(Debug, sqlx::FromRow)]
+pub struct AdminScheduleRow {
+    pub user_id: String,
+    pub user_name: String,
+    pub user_email: String,
+    pub user_disabled: bool,
+    pub douyin_nickname: Option<String>,
+    pub douyin_id: Option<String>,
+    pub schedule_id: String,
+    pub spark_id: String,
+    pub spark_name: Option<String>,
+    pub time: String,
+    pub message_json: Option<String>,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub enabled_at: i64,
+    pub delivery_total: i64,
+    pub delivery_sent: i64,
+    pub delivery_failed: i64,
+    pub last_sent_at: Option<i64>,
+    pub last_status: Option<String>,
+    pub total_count: i64,
+}
+
+/// One delivery record across all users.
+#[derive(Debug, sqlx::FromRow)]
+pub struct AdminDeliveryRow {
+    pub id: String,
+    pub user_id: String,
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+    pub schedule_id: String,
+    pub spark_id: String,
+    pub spark_name: Option<String>,
+    pub message: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub scheduled_for: i64,
+    pub sent_at: i64,
+    pub total_count: i64,
+}
 
 /// `(id, created_at, actor, action, target, detail)`
 pub type AuditRow = (i64, i64, String, String, String, String);
@@ -121,6 +169,7 @@ impl Db {
             .bind(user_id)
             .execute(&self.pool)
             .await?;
+        self.notify(user_id, NoticeKind::Session);
         Ok(result.rows_affected())
     }
 
@@ -405,23 +454,37 @@ impl Db {
         .await
     }
 
-    /// Paged user list with today's send counts, newest first. `douyin_only` keeps
-    /// only users with a Douyin account connected.
+    /// Paged user list with today's and all-time send counts, newest first.
+    /// `douyin_only` keeps only users with a Douyin account connected.
+    /// `disabled_only` of `Some(true)` keeps only disabled users, `Some(false)`
+    /// keeps only active users.
     pub async fn list_users_admin(
         &self,
         q: Option<&str>,
         douyin_only: bool,
+        disabled_only: Option<bool>,
         today_from: i64,
         today_to: i64,
+        now: i64,
         limit: i64,
         offset: i64,
     ) -> sqlx::Result<(Vec<UserListRow>, i64)> {
         let pattern = q.map(like_pattern);
         let rows: Vec<UserListRow> = sqlx::query_as(
             "SELECT u.id, u.name, u.email, u.disabled, u.created_at, u.last_login_at,
-                    u.state_json::text,
-                    EXISTS (SELECT 1 FROM douyin_sessions ds WHERE ds.user_id = u.id),
-                    COALESCE(t.total, 0), COALESCE(t.sent, 0), COALESCE(t.failed, 0)
+                    u.state_json::text AS state_json,
+                    EXISTS (SELECT 1 FROM douyin_sessions ds WHERE ds.user_id = u.id) AS has_cookies,
+                    COALESCE(t.total, 0) AS today_total,
+                    COALESCE(t.sent, 0) AS today_sent,
+                    COALESCE(t.failed, 0) AS today_failed,
+                    COALESCE(a.total, 0) AS all_total,
+                    COALESCE(a.sent, 0) AS all_sent,
+                    COALESCE(a.failed, 0) AS all_failed,
+                    a.last_at AS last_delivery_at,
+                    (SELECT COUNT(*) FROM sessions s
+                     WHERE s.user_id = u.id AND s.expires_at > $7) AS active_sessions,
+                    (SELECT ds.updated_at FROM douyin_sessions ds
+                     WHERE ds.user_id = u.id) AS douyin_session_updated_at
              FROM users u
              LEFT JOIN (
                SELECT user_id, COUNT(*) AS total,
@@ -429,10 +492,19 @@ impl Db {
                       COUNT(*) FILTER (WHERE status = 'failed') AS failed
                FROM deliveries WHERE sent_at >= $1 AND sent_at < $2 GROUP BY user_id
              ) t ON t.user_id = u.id
+             LEFT JOIN (
+               SELECT user_id, COUNT(*) AS total,
+                      COUNT(*) FILTER (WHERE status = 'sent') AS sent,
+                      COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+                      MAX(sent_at) AS last_at
+               FROM deliveries GROUP BY user_id
+             ) a ON a.user_id = u.id
              WHERE ($3::text IS NULL OR u.name ILIKE $3 ESCAPE '\\' OR u.email ILIKE $3 ESCAPE '\\'
                     OR (u.state_json->'douyin'->>'nickname') ILIKE $3 ESCAPE '\\'
-                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $3 ESCAPE '\\')
+                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $3 ESCAPE '\\'
+                    OR u.id ILIKE $3 ESCAPE '\\')
                AND (NOT $6::bool OR jsonb_typeof(u.state_json->'douyin') = 'object')
+               AND ($8::boolean IS NULL OR u.disabled = $8)
              ORDER BY u.created_at DESC
              LIMIT $4 OFFSET $5",
         )
@@ -442,20 +514,173 @@ impl Db {
         .bind(limit)
         .bind(offset)
         .bind(douyin_only)
+        .bind(now)
+        .bind(disabled_only)
         .fetch_all(&self.pool)
         .await?;
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM users u
              WHERE ($1::text IS NULL OR u.name ILIKE $1 ESCAPE '\\' OR u.email ILIKE $1 ESCAPE '\\'
                     OR (u.state_json->'douyin'->>'nickname') ILIKE $1 ESCAPE '\\'
-                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $1 ESCAPE '\\')
-               AND (NOT $2::bool OR jsonb_typeof(u.state_json->'douyin') = 'object')",
+                    OR (u.state_json->'douyin'->>'douyinId') ILIKE $1 ESCAPE '\\'
+                    OR u.id ILIKE $1 ESCAPE '\\')
+               AND (NOT $2::bool OR jsonb_typeof(u.state_json->'douyin') = 'object')
+               AND ($3::boolean IS NULL OR u.disabled = $3)",
         )
         .bind(pattern.as_deref())
         .bind(douyin_only)
+        .bind(disabled_only)
         .fetch_one(&self.pool)
         .await?;
         Ok((rows, total))
+    }
+
+    /// Every schedule across all users, with owner, friend name and delivery
+    /// aggregates. `enabled` filters to enabled (`Some(true)`) or paused
+    /// (`Some(false)`) schedules. Ordered by owner join date, then time.
+    pub async fn list_schedules_admin(
+        &self,
+        q: Option<&str>,
+        enabled: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> sqlx::Result<(Vec<AdminScheduleRow>, i64)> {
+        let pattern = q.map(like_pattern);
+        let rows: Vec<AdminScheduleRow> = sqlx::query_as(
+            "SELECT u.id AS user_id, u.name AS user_name, u.email AS user_email,
+                    u.disabled AS user_disabled,
+                    u.state_json->'douyin'->>'nickname' AS douyin_nickname,
+                    u.state_json->'douyin'->>'douyinId' AS douyin_id,
+                    s->>'id' AS schedule_id, COALESCE(s->>'sparkId', '') AS spark_id,
+                    sp.name AS spark_name,
+                    COALESCE(s->>'time', '') AS time,
+                    (s->'message')::text AS message_json,
+                    COALESCE((s->>'enabled')::boolean, false) AS enabled,
+                    COALESCE((s->>'createdAt')::bigint, 0) AS created_at,
+                    COALESCE((s->>'enabledAt')::bigint, 0) AS enabled_at,
+                    COALESCE(agg.total, 0) AS delivery_total,
+                    COALESCE(agg.sent, 0) AS delivery_sent,
+                    COALESCE(agg.failed, 0) AS delivery_failed,
+                    agg.last_sent_at, agg.last_status,
+                    COUNT(*) OVER() AS total_count
+             FROM users u
+             CROSS JOIN LATERAL jsonb_array_elements(
+               CASE WHEN jsonb_typeof(u.state_json->'schedules') = 'array'
+                    THEN u.state_json->'schedules' ELSE '[]'::jsonb END
+             ) AS s
+             LEFT JOIN LATERAL (
+               SELECT sp->>'name' AS name
+               FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(u.state_json->'sparks') = 'array'
+                      THEN u.state_json->'sparks' ELSE '[]'::jsonb END
+               ) AS sp
+               WHERE sp->>'id' = s->>'sparkId'
+               LIMIT 1
+             ) sp ON TRUE
+             LEFT JOIN LATERAL (
+               SELECT COUNT(*) AS total,
+                      COUNT(*) FILTER (WHERE d.status = 'sent') AS sent,
+                      COUNT(*) FILTER (WHERE d.status = 'failed') AS failed,
+                      MAX(d.sent_at) AS last_sent_at,
+                      (ARRAY_AGG(d.status ORDER BY d.sent_at DESC))[1] AS last_status
+               FROM deliveries d
+               WHERE d.user_id = u.id AND d.schedule_id = s->>'id'
+             ) agg ON TRUE
+             WHERE ($1::text IS NULL
+                    OR u.name ILIKE $1 ESCAPE '\\'
+                    OR u.email ILIKE $1 ESCAPE '\\'
+                    OR u.id ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(s->>'id', '') ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(s->>'sparkId', '') ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(sp.name, '') ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(s->>'time', '') ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(s->>'message', '') ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(s->'message'->>'name', '') ILIKE $1 ESCAPE '\\')
+               AND ($2::boolean IS NULL OR COALESCE((s->>'enabled')::boolean, false) = $2)
+             ORDER BY u.created_at DESC, COALESCE(s->>'time', ''), s->>'id'
+             LIMIT $3 OFFSET $4",
+        )
+        .bind(pattern.as_deref())
+        .bind(enabled)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let total = rows.first().map(|row| row.total_count).unwrap_or(0);
+        Ok((rows, total))
+    }
+
+    /// Every delivery record across all users, newest first, with owner and
+    /// friend names. `status` is `Some("sent")`, `Some("failed")` or `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_deliveries_admin(
+        &self,
+        q: Option<&str>,
+        status: Option<&str>,
+        user_id: Option<&str>,
+        from: Option<i64>,
+        to: Option<i64>,
+        limit: i64,
+        offset: i64,
+    ) -> sqlx::Result<(Vec<AdminDeliveryRow>, i64)> {
+        let pattern = q.map(like_pattern);
+        let rows: Vec<AdminDeliveryRow> = sqlx::query_as(
+            "SELECT d.id, d.user_id, u.name AS user_name, u.email AS user_email,
+                    d.schedule_id, d.spark_id,
+                    (SELECT sp->>'name'
+                     FROM jsonb_array_elements(
+                       CASE WHEN jsonb_typeof(u.state_json->'sparks') = 'array'
+                            THEN u.state_json->'sparks' ELSE '[]'::jsonb END
+                     ) AS sp
+                     WHERE sp->>'id' = d.spark_id
+                     LIMIT 1) AS spark_name,
+                    d.message, d.status, d.error, d.scheduled_for, d.sent_at,
+                    COUNT(*) OVER() AS total_count
+             FROM deliveries d
+             LEFT JOIN users u ON u.id = d.user_id
+             WHERE ($1::text IS NULL
+                    OR d.message ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(d.error, '') ILIKE $1 ESCAPE '\\'
+                    OR d.id ILIKE $1 ESCAPE '\\'
+                    OR d.schedule_id ILIKE $1 ESCAPE '\\'
+                    OR d.spark_id ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(u.name, '') ILIKE $1 ESCAPE '\\'
+                    OR COALESCE(u.email, '') ILIKE $1 ESCAPE '\\'
+                    OR EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(u.state_json->'sparks') = 'array'
+                             THEN u.state_json->'sparks' ELSE '[]'::jsonb END
+                      ) AS sp
+                      WHERE sp->>'id' = d.spark_id AND (sp->>'name') ILIKE $1 ESCAPE '\\'
+                    ))
+               AND ($2::text IS NULL OR d.status = $2)
+               AND ($3::text IS NULL OR d.user_id = $3)
+               AND ($4::bigint IS NULL OR d.sent_at >= $4)
+               AND ($5::bigint IS NULL OR d.sent_at < $5)
+             ORDER BY d.sent_at DESC, d.id DESC
+             LIMIT $6 OFFSET $7",
+        )
+        .bind(pattern.as_deref())
+        .bind(status)
+        .bind(user_id)
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let total = rows.first().map(|row| row.total_count).unwrap_or(0);
+        Ok((rows, total))
+    }
+
+    /// `(created_at, expires_at)` of every login session of a user.
+    pub async fn user_sessions_admin(&self, user_id: &str) -> sqlx::Result<Vec<(i64, i64)>> {
+        sqlx::query_as(
+            "SELECT created_at, expires_at FROM sessions WHERE user_id = $1 ORDER BY expires_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
     }
 
     pub async fn user_disabled(&self, user_id: &str) -> sqlx::Result<bool> {
@@ -464,6 +689,13 @@ impl Db {
             .fetch_optional(&self.pool)
             .await?;
         Ok(flag.unwrap_or(false))
+    }
+
+    pub async fn douyin_session_updated_at(&self, user_id: &str) -> sqlx::Result<Option<i64>> {
+        sqlx::query_scalar("SELECT updated_at FROM douyin_sessions WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
     }
 
     /// `(id, name, email, disabled, created_at, last_login_at, state_json, has_cookies)`

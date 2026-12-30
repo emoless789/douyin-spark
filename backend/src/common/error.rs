@@ -44,6 +44,9 @@ impl ApiError {
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::Unauthorized(message.into())
     }
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::Forbidden(message.into())
+    }
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::NotFound(message.into())
     }

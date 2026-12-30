@@ -1,9 +1,9 @@
-//! Douyin web IM protobuf helpers: chat list, message history, read receipts
-//! and text sending through `imapi.douyin.com`.
+//! Douyin web IM protobuf helpers: chat list and text sending through
+//! `imapi.douyin.com`.
 //!
 //! The request envelope and send flow are ported from the verified probe in
-//! `src/bin/probe.rs`; the read endpoints were captured from the web chat page
-//! (cmds 2043 / 301 / 2002 / 608).
+//! `src/bin/probe.rs`; the chat list endpoint was captured from the web chat
+//! page (cmds 2043 / 608).
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -513,14 +513,6 @@ pub struct ChatMessage {
     /// Unix milliseconds.
     pub time: i64,
     pub is_mine: bool,
-}
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct MessagePage {
-    pub messages: Vec<ChatMessage>,
-    pub next_cursor: String,
-    pub has_more: bool,
 }
 
 struct ParsedInitPage {
@@ -1185,104 +1177,6 @@ pub async fn im_fetch_chats(
     });
     out.truncate(max_chats);
     Ok(out)
-}
-
-/// Reads a page of conversation history (cmd 301, `/v1/message/get_by_conversation`).
-/// `cursor` is the anchor message index ("0" starts from the latest messages).
-#[allow(clippy::too_many_arguments)]
-pub async fn im_fetch_messages(
-    dy: &reqwest::Client,
-    ua: &str,
-    imapi: &str,
-    conversation_id: &str,
-    conversation_type: u32,
-    short_id: u64,
-    cursor: u64,
-    limit: usize,
-) -> std::result::Result<MessagePage, ImError> {
-    let limit = limit.clamp(1, 100);
-    let mut body = Vec::new();
-    body.extend(pb_str(1, conversation_id));
-    body.extend(pb_uint(2, conversation_type as u64));
-    body.extend(pb_uint(3, short_id));
-    body.extend(pb_uint(4, 1)); // MessageDirection::OLDER
-    body.extend(pb_uint(5, cursor));
-    body.extend(pb_uint(6, limit as u64));
-    let reply = im_call(
-        dy,
-        ua,
-        imapi,
-        "/v1/message/get_by_conversation",
-        301,
-        301,
-        &body,
-        1,
-    )
-    .await?;
-    let fields = pb_parse(&reply.body)
-        .ok_or_else(|| ImError::Transport(anyhow!("bad get_by_conversation body")))?;
-    let next_cursor = pb_get_uint(&fields, 2).unwrap_or(0);
-    let has_more = pb_get_uint(&fields, 3).unwrap_or(0) != 0;
-
-    let mut seen: HashMap<String, ()> = HashMap::new();
-    let mut rows: Vec<(i64, u64, u64, ChatMessage)> = Vec::new();
-    for raw in pb_get_all_bytes(&fields, 1) {
-        let Some(msg) = decode_message(raw, reply.uid) else {
-            continue;
-        };
-        let dedupe_key = if msg.view.server_message_id == "0" {
-            format!("{}:{}", msg.view.sender_uid, msg.view.index)
-        } else {
-            msg.view.server_message_id.clone()
-        };
-        if seen.insert(dedupe_key, ()).is_some() {
-            continue;
-        }
-        rows.push((
-            msg.view.time,
-            msg.index_v1.unwrap_or(0),
-            msg.index_v2.unwrap_or(0),
-            msg.view,
-        ));
-    }
-    rows.sort_by_key(|(time, i1, i2, _)| (*time, *i1, *i2));
-    Ok(MessagePage {
-        messages: rows.into_iter().map(|(_, _, _, m)| m).collect(),
-        next_cursor: next_cursor.to_string(),
-        has_more,
-    })
-}
-
-/// Marks a conversation read on the server (cmd 2002, `/v3/conversation/mark_read`,
-/// body field 604) so the unread badge clears across Douyin clients.
-#[allow(clippy::too_many_arguments)]
-pub async fn im_mark_read(
-    dy: &reqwest::Client,
-    ua: &str,
-    imapi: &str,
-    conversation_id: &str,
-    short_id: u64,
-    conversation_type: u32,
-    read_index: u64,
-    inbox_type: u32,
-) -> std::result::Result<(), ImError> {
-    let mut body = Vec::new();
-    body.extend(pb_str(1, conversation_id));
-    body.extend(pb_uint(2, short_id));
-    body.extend(pb_uint(3, conversation_type as u64));
-    body.extend(pb_uint(4, read_index));
-    im_call(
-        dy,
-        ua,
-        imapi,
-        "/v3/conversation/mark_read",
-        2002,
-        604,
-        &body,
-        u64::from(inbox_type.max(1)),
-    )
-    .await?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2030,41 +1924,6 @@ mod tests {
         assert_eq!(group_chat.avatar.as_deref(), Some("https://example.com/icon.png"));
         assert_eq!(group_chat.last_message.as_deref(), Some("[表情] 早上好"));
         assert!(group_chat.peer_uid.is_none());
-    }
-
-    #[test]
-    fn parses_message_history_page_sorted() {
-        let mut body = Vec::new();
-        body.extend(pb_bytes(
-            1,
-            &message(9, 31, 8, 2000, 7, r#"{"text":"b"}"#, 1_700_000_002_000),
-        ));
-        body.extend(pb_bytes(
-            1,
-            &message(8, 30, 7, 1000, 7, r#"{"text":"a"}"#, 1_700_000_001_000),
-        ));
-        body.extend(pb_uint(2, 30));
-        body.extend(pb_uint(3, 1));
-
-        let envelope = reply_envelope(301, 0, "OK", 1000, &body);
-        let (status, _, uid, inner) = decode_reply(&envelope, 301).unwrap();
-        assert_eq!(status, 0);
-        assert_eq!(uid, Some(1000));
-        let fields = pb_parse(&inner).unwrap();
-        assert_eq!(pb_get_uint(&fields, 2), Some(30));
-        assert_eq!(pb_get_uint(&fields, 3), Some(1));
-        assert_eq!(pb_get_all_bytes(&fields, 1).len(), 2);
-
-        let mut rows: Vec<_> = pb_get_all_bytes(&fields, 1)
-            .into_iter()
-            .filter_map(|raw| decode_message(raw, uid))
-            .map(|m| (m.view.time, m.view))
-            .collect();
-        rows.sort_by_key(|(t, _)| *t);
-        assert_eq!(rows[0].1.text, "a");
-        assert!(rows[0].1.is_mine);
-        assert!(!rows[1].1.is_mine);
-        assert_eq!(rows[1].1.index, "31");
     }
 
     #[test]

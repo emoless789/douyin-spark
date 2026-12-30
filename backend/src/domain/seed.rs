@@ -1,10 +1,10 @@
-//! Initial workspace for a newly registered account. Accounts start empty:
+//! Initial user state for a newly registered account. Accounts start empty:
 //! no sample friends, plans or history.
 
-use crate::domain::models::{Prefs, WorkspaceData};
+use crate::domain::models::{Prefs, UserState};
 
-pub fn empty_workspace(now: i64) -> WorkspaceData {
-    WorkspaceData {
+pub fn empty_state(now: i64) -> UserState {
+    UserState {
         douyin: None,
         sparks: Vec::new(),
         schedules: Vec::new(),
