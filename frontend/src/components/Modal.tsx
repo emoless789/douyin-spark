@@ -33,7 +33,7 @@ export function Modal({
   title: ReactNode
   description?: ReactNode
   size?: keyof typeof MODAL_WIDTHS
-  children: ReactNode
+  children?: ReactNode
   footer?: ReactNode
   hideClose?: boolean
   dismissible?: boolean
@@ -167,9 +167,11 @@ export function Modal({
             </button>
           )}
         </div>
-        <div data-modal-body className="min-h-0 overflow-y-auto px-4 pb-3.5">
-          {children}
-        </div>
+        {children && (
+          <div data-modal-body className="min-h-0 overflow-y-auto px-4 pb-3.5">
+            {children}
+          </div>
+        )}
             {footer && (
               <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border bg-muted/30 px-4 py-3">
                 {footer}

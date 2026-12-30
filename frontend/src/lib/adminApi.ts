@@ -53,6 +53,11 @@ export interface AdminDouyin {
   avatar?: string | null
 }
 
+export interface AdminPrefs {
+  notifyFailure: boolean
+  notifySummary: boolean
+}
+
 export interface UserRow {
   id: string
   name: string
@@ -60,12 +65,18 @@ export interface UserRow {
   disabled: boolean
   createdAt: number
   lastLoginAt: number | null
+  startedAt: number
+  prefs: AdminPrefs
   hasCookies: boolean
+  douyinSessionUpdatedAt: number | null
   douyin: AdminDouyin | null
   sparkCount: number
   scheduleCount: number
   scheduleEnabled: number
+  activeSessions: number
   today: Counts
+  allTime: Counts
+  lastDeliveryAt: number | null
 }
 
 export interface UserPage {
@@ -82,22 +93,65 @@ export interface AdminSpark {
   tone: string
   streak: number
   avatar?: string | null
+  sparkStatus?: string
+  sparkStatusText?: string
+  sparkStatusUntil?: number
+  conversationId?: string
+  conversationShortId?: string
+  conversationType?: number
 }
 
 export interface AdminSchedule {
   id: string
   sparkId: string
   time: string
-  days: number[]
-  messages: SparkMessage[]
+  message: SparkMessage
   enabled: boolean
-  nextIndex: number
+  createdAt: number
+  enabledAt: number
+}
+
+/** One schedule across every user, as returned by the global schedules list. */
+export interface AdminScheduleRow {
+  id: string
+  userId: string
+  userName: string
+  userEmail: string
+  userDisabled: boolean
+  douyinNickname: string | null
+  douyinId: string | null
+  sparkId: string
+  sparkName: string | null
+  time: string
+  message: SparkMessage
+  messagePreview: string
+  enabled: boolean
+  createdAt: number
+  enabledAt: number
+  delivery: {
+    total: number
+    sent: number
+    failed: number
+    lastSentAt: number | null
+    lastStatus: string | null
+  }
+}
+
+export interface AdminSchedulePage {
+  items: AdminScheduleRow[]
+  total: number
+  page: number
+  pageSize: number
 }
 
 export interface AdminDelivery {
   id: string
+  userId?: string
+  userName?: string
+  userEmail?: string
   scheduleId: string
   sparkId: string
+  sparkName?: string | null
   message: SparkMessage
   status: 'sent' | 'failed' | string
   scheduledFor: number
@@ -105,21 +159,41 @@ export interface AdminDelivery {
   error?: string | null
 }
 
+export interface AdminDeliveryPage {
+  items: AdminDelivery[]
+  total: number
+  page: number
+  pageSize: number
+}
+
+export interface AdminSession {
+  createdAt: number
+  expiresAt: number
+  active: boolean
+}
+
 export interface UserDetail {
   user: {
     id: string
     name: string
     email: string
-      disabled: boolean
+    disabled: boolean
     createdAt: number
     lastLoginAt: number | null
+    startedAt: number
+    prefs: AdminPrefs
     hasCookies: boolean
   }
   douyin: AdminDouyin | null
-  stats: { today: Counts; last7Days: Counts; last30Days: Counts }
+  douyinSessionUpdatedAt: number | null
+  sessions: AdminSession[]
+  stats: { today: Counts; last7Days: Counts; last30Days: Counts; allTime: Counts }
   sparks: AdminSpark[]
   schedules: AdminSchedule[]
   deliveries: AdminDelivery[]
+  deliveriesTotal: number
+  deliveriesPage: number
+  deliveriesPageSize: number
 }
 
 export interface EmailSettings {
@@ -141,6 +215,28 @@ export interface EmailSettings {
     password: string
     from: string
   }
+}
+
+/** Runtime parameters editable from the admin console (stored in the DB). */
+export interface LoginMethods {
+  qr: boolean
+  password: boolean
+  sms: boolean
+  playwright: boolean
+}
+
+export interface RuntimeSettings {
+  schedulerEnabled: boolean
+  schedulerIntervalSecs: number
+  chatSyncIntervalSecs: number
+  chatSyncLimit: number
+  sseHeartbeatSecs: number
+  sseSessionCheckSecs: number
+  fallbackPollSecs: number
+  loginMethods: LoginMethods
+  playwrightExecutable: string
+  playwrightHeadless: boolean
+  playwrightTimeoutMinutes: number
 }
 
 export interface AuditItem {
@@ -198,16 +294,50 @@ export const adminApi = {
     q?: string
     /** Only users with a connected Douyin account. */
     douyin?: boolean
+    /** `active`, `disabled`, or omitted for all. */
+    status?: 'active' | 'disabled'
     page: number
     pageSize: number
   }) =>
     get<UserPage>('/admin/users', {
       q: params.q,
       douyin: params.douyin ? '1' : undefined,
+      status: params.status,
       page: params.page,
       pageSize: params.pageSize,
     }),
-  userDetail: (id: string) => get<UserDetail>(`/admin/users/${encodeURIComponent(id)}`),
+  userDetail: (id: string, page = 1, pageSize = 50) =>
+    get<UserDetail>(`/admin/users/${encodeURIComponent(id)}`, { page, pageSize }),
+  schedules: (params: {
+    q?: string
+    enabled?: 'enabled' | 'paused'
+    page: number
+    pageSize: number
+  }) =>
+    get<AdminSchedulePage>('/admin/schedules', {
+      q: params.q,
+      enabled: params.enabled,
+      page: params.page,
+      pageSize: params.pageSize,
+    }),
+  deliveries: (params: {
+    q?: string
+    status?: 'sent' | 'failed'
+    userId?: string
+    from?: number
+    to?: number
+    page: number
+    pageSize: number
+  }) =>
+    get<AdminDeliveryPage>('/admin/deliveries', {
+      q: params.q,
+      status: params.status,
+      userId: params.userId,
+      from: params.from,
+      to: params.to,
+      page: params.page,
+      pageSize: params.pageSize,
+    }),
   setDisabled: (id: string, disabled: boolean) =>
     post<{ ok: boolean }>(`/admin/users/${encodeURIComponent(id)}/disabled`, { disabled }),
   resetPassword: (id: string) =>
@@ -223,6 +353,10 @@ export const adminApi = {
       `/admin/users/${encodeURIComponent(userId)}/schedules/${encodeURIComponent(scheduleId)}/toggle`,
       { enabled },
     ),
+
+  runtimeSettings: () => get<RuntimeSettings>('/admin/runtime-settings'),
+  saveRuntimeSettings: (settings: RuntimeSettings) =>
+    put<RuntimeSettings>('/admin/runtime-settings', settings),
 
   emailSettings: () => get<EmailSettings>('/admin/email-settings'),
   saveEmailSettings: (settings: EmailSettings) =>

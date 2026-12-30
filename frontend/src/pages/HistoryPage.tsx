@@ -3,16 +3,18 @@ import {
   CircleAlert,
   CircleCheck,
   History,
+  ReceiptText,
   Repeat2,
   Send,
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import type { AppState, ToastFn } from '../lib/types'
+import type { AppState, Delivery } from '../lib/types'
 import { deliveryStats, formatSentStamp } from '../lib/format'
 import { useNow } from '../lib/hooks'
 import { useI18n } from '../lib/i18n'
 import { EASE_OUT, fadeUpItem, listItem, staggerContainer } from '../lib/motion'
 import { AnimatedNumber } from '../components/AnimatedNumber'
+import { DeliveryDetailModal } from '../components/DeliveryDetailModal'
 import { MessagePreview } from '../components/MessagePreview'
 import {
   Avatar,
@@ -26,22 +28,16 @@ import {
 type Filter = 'all' | 'sent' | 'failed'
 const PAGE_SIZE = 12
 
-export function HistoryPage({
-  state,
-  retryDelivery,
-  toast,
-}: {
-  state: AppState
-  retryDelivery: (deliveryId: string) => Promise<boolean>
-  toast: ToastFn
-}) {
+export function HistoryPage({ state }: { state: AppState }) {
   const now = useNow(60_000)
   const { locale, t } = useI18n()
-  const { history, sparks } = state
+  const { history, sparks, schedules } = state
   const [filter, setFilter] = useState<Filter>('all')
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  const [detail, setDetail] = useState<Delivery | null>(null)
 
   const sparkById = new Map(sparks.map((spark) => [spark.id, spark]))
+  const scheduleById = new Map(schedules.map((schedule) => [schedule.id, schedule]))
   const sorted = [...history].sort((a, b) => b.sentAt - a.sentAt)
   const stats = deliveryStats(sorted)
   const counts: Record<Filter, number> = {
@@ -65,12 +61,6 @@ export function HistoryPage({
   const changeFilter = (next: Filter) => {
     setFilter(next)
     setVisibleCount(PAGE_SIZE)
-  }
-
-  const handleRetry = async (deliveryId: string, sparkName: string) => {
-    if (await retryDelivery(deliveryId)) {
-      toast(t('toast.resent'), { description: t('toast.resentDesc', { name: sparkName }) })
-    }
   }
 
   const summary = [
@@ -198,12 +188,13 @@ export function HistoryPage({
       ) : (
         <motion.div variants={fadeUpItem}>
         <Card className="overflow-hidden">
-          <div className="hidden items-center gap-4 border-b border-border px-5 py-2.5 text-xs font-medium text-muted-foreground md:grid md:grid-cols-[124px_132px_minmax(0,1fr)_88px_64px]">
+          <div className="hidden items-center gap-4 border-b border-border px-5 py-2.5 text-xs font-medium text-muted-foreground md:grid md:grid-cols-[124px_132px_minmax(0,1fr)_88px_minmax(0,180px)_112px]">
             <span>{t('history.colTime')}</span>
             <span>{t('history.colFriend')}</span>
             <span>{t('history.colMessage')}</span>
             <span>{t('history.colStatus')}</span>
-            <span className="text-right">{t('history.colAction')}</span>
+            <span>{t('history.colRemark')}</span>
+            <span className="text-right">{t('history.colDetail')}</span>
           </div>
           <AnimatePresence initial={false} mode="popLayout">
           <motion.ul layout className="m-0 list-none p-0">
@@ -221,7 +212,7 @@ export function HistoryPage({
                     transition: { duration: 0.3, ease: EASE_OUT, delay: Math.min(index, 10) * 0.03 },
                   }}
                   exit={{ opacity: 0, transition: { duration: 0.14 } }}
-                  className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 border-t border-border px-4 py-3.5 transition-colors duration-150 first:border-t-0 hover:bg-muted/30 md:grid-cols-[124px_132px_minmax(0,1fr)_88px_64px] md:gap-4 md:px-5"
+                  className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 border-t border-border px-4 py-3.5 transition-colors duration-150 first:border-t-0 hover:bg-muted/30 md:grid-cols-[124px_132px_minmax(0,1fr)_88px_minmax(0,180px)_112px] md:gap-4 md:px-5"
                 >
                   <span className="col-start-1 row-start-1 text-[13px] text-muted-foreground tabular-nums md:col-auto md:row-auto">
                     {formatSentStamp(item.sentAt, now, locale)}
@@ -243,11 +234,6 @@ export function HistoryPage({
                     <p className="m-0 text-sm leading-5 text-secondary-foreground">
                       <MessagePreview message={item.message} />
                     </p>
-                    {!sent && item.error && (
-                      <p className="m-0 mt-0.5 text-[13px] leading-5 text-destructive">
-                        {item.error}
-                      </p>
-                    )}
                   </div>
 
                   <span className="col-start-2 row-start-1 justify-self-end md:col-auto md:row-auto md:justify-self-start">
@@ -264,16 +250,26 @@ export function HistoryPage({
                     </Badge>
                   </span>
 
-                  <span className="col-span-2 row-start-4 flex justify-start empty:hidden md:col-span-1 md:row-auto md:justify-end">
-                    {!sent && (
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        onClick={() => handleRetry(item.id, spark?.name ?? t('common.friend'))}
+                  <span className="col-span-2 row-start-4 min-w-0 md:col-span-1 md:row-auto">
+                    {!sent && item.error && (
+                      <span
+                        title={item.error}
+                        className="block truncate text-[13px] leading-5 text-destructive"
                       >
-                        {t('common.retry')}
-                      </Button>
+                        {item.error}
+                      </span>
                     )}
+                  </span>
+
+                  <span className="col-span-2 row-start-5 flex justify-end md:col-span-1 md:row-auto">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      iconLeft={<ReceiptText aria-hidden="true" />}
+                      onClick={() => setDetail(item)}
+                    >
+                      {t('history.colDetail')}
+                    </Button>
                   </span>
                 </motion.li>
               )
@@ -295,6 +291,13 @@ export function HistoryPage({
         </Card>
         </motion.div>
       )}
+
+      <DeliveryDetailModal
+        delivery={detail}
+        spark={detail ? sparkById.get(detail.sparkId) : undefined}
+        schedule={detail ? scheduleById.get(detail.scheduleId) : undefined}
+        onClose={() => setDetail(null)}
+      />
     </motion.div>
   )
 }

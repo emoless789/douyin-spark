@@ -20,12 +20,10 @@ import {
 import { AnimatePresence, motion } from 'motion/react'
 import type { AppState, ToastFn } from '../lib/types'
 import type { ThemePreference } from '../lib/hooks'
-import { errorMessage } from '../lib/api'
+import { api, errorMessage } from '../lib/api'
 import { useI18n } from '../lib/i18n'
 import { fadeUpItem, staggerContainer } from '../lib/motion'
 import {
-  Avatar,
-  Badge,
   Button,
   Card,
   PageHeader,
@@ -50,7 +48,7 @@ export function SettingsPage({
   state: AppState
   theme: ThemePreference
   onSetTheme: (theme: ThemePreference) => void
-  updateUser: (user: { name: string; email: string }) => Promise<boolean>
+  updateUser: (user: { name: string; email: string; code?: string }) => Promise<boolean>
   setPref: (key: 'notifyFailure' | 'notifySummary', value: boolean) => Promise<boolean>
   logout: () => void
   changePassword: (payload: { currentPassword: string; newPassword: string }) => Promise<void>
@@ -62,9 +60,22 @@ export function SettingsPage({
   const user = state.user!
   const [name, setName] = useState(user.name)
   const [email, setEmail] = useState(user.email)
-  const [errors, setErrors] = useState<{ name?: string; email?: string }>({})
+  const [code, setCode] = useState('')
+  // Address the current code was sent to; editing the email resets the code.
+  const [codeSentTo, setCodeSentTo] = useState<string | null>(null)
+  const [cooldown, setCooldown] = useState(0)
+  const [sendingCode, setSendingCode] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [errors, setErrors] = useState<{ name?: string; email?: string; code?: string }>({})
 
-  const dirty = name.trim() !== user.name || email.trim() !== user.email
+  const emailChanged = email.trim().toLowerCase() !== user.email.toLowerCase()
+  const dirty = name.trim() !== user.name || emailChanged
+
+  useEffect(() => {
+    if (cooldown <= 0) return
+    const timer = window.setTimeout(() => setCooldown((value) => value - 1), 1000)
+    return () => window.clearTimeout(timer)
+  }, [cooldown])
 
   useEffect(() => {
     if (!hash) return
@@ -82,42 +93,71 @@ export function SettingsPage({
     }
   }, [hash])
 
+  const handleSendCode = async () => {
+    const address = email.trim()
+    if (!EMAIL_RE.test(address)) {
+      setErrors((prev) => ({ ...prev, email: t('settings.errEmailInvalid') }))
+      return
+    }
+    setSendingCode(true)
+    try {
+      await api.sendEmailChangeCode(address)
+      setCodeSentTo(address.toLowerCase())
+      setCooldown(60)
+      setErrors((prev) => ({ ...prev, code: undefined }))
+      toast(t('settings.codeSent'))
+    } catch (error) {
+      toast(errorMessage(error), { tone: 'error' })
+    } finally {
+      setSendingCode(false)
+    }
+  }
+
   const handleSaveProfile = async (event: FormEvent) => {
     event.preventDefault()
-    const nextErrors: { name?: string; email?: string } = {}
+    if (saving) return
+    const nextErrors: { name?: string; email?: string; code?: string } = {}
     if (!name.trim()) nextErrors.name = t('settings.errName')
     if (!email.trim()) nextErrors.email = t('settings.errEmailRequired')
     else if (!EMAIL_RE.test(email.trim())) nextErrors.email = t('settings.errEmailInvalid')
+    if (emailChanged && !/^\d{6}$/.test(code.trim())) nextErrors.code = t('settings.errCode')
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return
-    if (await updateUser({ name: name.trim(), email: email.trim() })) {
-      toast(t('settings.toastProfileSaved'))
+    setSaving(true)
+    try {
+      const saved = await updateUser({
+        name: name.trim(),
+        email: email.trim(),
+        code: emailChanged ? code.trim() : undefined,
+      })
+      if (saved) {
+        setCode('')
+        setCodeSentTo(null)
+        setCooldown(0)
+        toast(t('settings.toastProfileSaved'))
+      }
+    } finally {
+      setSaving(false)
     }
   }
 
   return (
     <motion.div initial="hidden" animate="show" variants={staggerContainer(0.06)}>
       <motion.div variants={fadeUpItem}>
-        <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
+        <PageHeader title={t('settings.title')} />
       </motion.div>
 
       <div className="grid items-start gap-5 xl:grid-cols-2">
       <motion.div variants={staggerContainer(0.06)} className="flex flex-col gap-5">
         <motion.div id="spark-account" variants={fadeUpItem} className="scroll-mt-6">
         <Card className="p-5">
-          <div className="mb-4 flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="m-0 text-base font-semibold tracking-tight text-foreground">
-                  {t('settings.profileTitle')}
-                </h2>
-                <Badge tone="brand">{t('settings.profileBadge')}</Badge>
-              </div>
-              <p className="m-0 mt-1 text-sm text-secondary-foreground">
-                {t('settings.profileDesc')}
-              </p>
-            </div>
-            <Avatar name={user.name} tone="moss" size={40} />
+          <div className="mb-4">
+            <h2 className="m-0 text-base font-semibold tracking-tight text-foreground">
+              {t('settings.profileTitle')}
+            </h2>
+            <p className="m-0 mt-1 text-sm text-secondary-foreground">
+              {t('settings.profileDesc')}
+            </p>
           </div>
           <form onSubmit={handleSaveProfile} noValidate>
             <div className="grid gap-4 sm:grid-cols-2">
@@ -141,10 +181,48 @@ export function SettingsPage({
                 leading={<Mail aria-hidden="true" />}
                 error={errors.email}
                 onChange={(event) => {
-                  setEmail(event.target.value)
+                  const value = event.target.value
+                  setEmail(value)
                   if (errors.email) setErrors((prev) => ({ ...prev, email: undefined }))
+                  // A code only proves the address it was sent to.
+                  if (codeSentTo && value.trim().toLowerCase() !== codeSentTo) {
+                    setCode('')
+                    setCodeSentTo(null)
+                    setCooldown(0)
+                    if (errors.code) setErrors((prev) => ({ ...prev, code: undefined }))
+                  }
                 }}
               />
+              {emailChanged && (
+                <TextField
+                  containerClassName="sm:col-start-2"
+                  label={t('settings.codeLabel')}
+                  labelAccessory={
+                    <button
+                      type="button"
+                      onClick={handleSendCode}
+                      disabled={sendingCode || cooldown > 0 || saving}
+                      className="cursor-pointer text-[13px] font-medium text-brand-strong underline-offset-4 transition-colors hover:underline disabled:cursor-not-allowed disabled:text-muted-foreground disabled:no-underline"
+                    >
+                      {cooldown > 0
+                        ? t('settings.resendIn', { count: cooldown })
+                        : t('settings.sendCode')}
+                    </button>
+                  }
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder={t('settings.codePlaceholder')}
+                  maxLength={6}
+                  leading={<ShieldCheck aria-hidden="true" />}
+                  value={code}
+                  error={errors.code}
+                  hint={t('settings.codeHint')}
+                  onChange={(event) => {
+                    setCode(event.target.value.replace(/\D/g, ''))
+                    if (errors.code) setErrors((prev) => ({ ...prev, code: undefined }))
+                  }}
+                />
+              )}
             </div>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <p className="m-0 text-[13px] text-muted-foreground">
@@ -154,6 +232,7 @@ export function SettingsPage({
                 variant="brand"
                 type="submit"
                 disabled={!dirty}
+                loading={saving}
                 className="border border-input disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
               >
                 {t('settings.saveChanges')}
@@ -168,27 +247,14 @@ export function SettingsPage({
         </motion.div>
 
         <motion.div variants={fadeUpItem}>
-        <Card className="p-5">
-          <div className="mb-3">
-            <h2 className="m-0 text-base font-semibold tracking-tight text-foreground">
-              {t('settings.dataTitle')}
-            </h2>
-            <p className="m-0 mt-1 text-sm text-secondary-foreground">
-              {t('settings.dataDesc')}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-            <p className="m-0 text-[13px] text-muted-foreground">
-              {t('settings.currentLogin', { name: user.name, email: user.email })}
-            </p>
-            <Button
-              variant="secondary"
-              iconLeft={<LogOut aria-hidden="true" />}
-              onClick={logout}
-            >
-              {t('settings.logout')}
-            </Button>
-          </div>
+        <Card className="flex justify-end p-4">
+          <Button
+            variant="secondary"
+            iconLeft={<LogOut aria-hidden="true" />}
+            onClick={logout}
+          >
+            {t('settings.logout')}
+          </Button>
         </Card>
         </motion.div>
       </motion.div>
@@ -425,7 +491,7 @@ function DeleteAccountCard({
     }
     setDeleting(true)
     try {
-      // On success the workspace is cleared and this page unmounts.
+      // On success the state is cleared and this page unmounts.
       await deleteAccount(password)
     } catch (err) {
       setError(errorMessage(err))

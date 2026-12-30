@@ -20,7 +20,7 @@ import { useI18n } from '../lib/i18n'
 import { resolveSparkStatus, sparkStatusMeta } from '../lib/sparkStatus'
 import { MessageEditor } from './MessageEditor'
 import { Modal } from './Modal'
-import { TimeField } from './TimeField'
+import { TimePicker } from './TimePicker'
 import { Avatar, Badge, Button, SparkGlyph, Spinner } from './ui'
 
 const CHAT_TONES: SparkTone[] = ['moss', 'sky', 'clay', 'plum', 'teal', 'stone']
@@ -41,6 +41,7 @@ interface SparkCandidateOption {
   avatar?: string
   isGroup?: boolean
   preview?: string
+  alreadyAdded?: boolean
   streak?: number
   sparkStatus?: SparkStatus
   sparkStatusText?: string
@@ -93,7 +94,9 @@ function AddSparkForm({
   const [time, setTime] = useState('21:30')
   const [message, setMessage] = useState<SparkMessage>('')
   const [errors, setErrors] = useState<{ friend?: string; time?: string; message?: string }>({})
-  const selected = candidates.filter((candidate) => selectedKeys.includes(candidate.key))
+  const selected = candidates.filter(
+    (candidate) => !candidate.alreadyAdded && selectedKeys.includes(candidate.key),
+  )
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
@@ -136,10 +139,8 @@ function AddSparkForm({
         id: uid('schedule'),
         sparkId: spark.id,
         time,
-        days: [0, 1, 2, 3, 4, 5, 6],
-        messages: [trimmedMessage],
+        message: trimmedMessage,
         enabled: true,
-        nextIndex: 0,
         createdAt: now,
         enabledAt: now,
       }
@@ -182,17 +183,23 @@ function AddSparkForm({
             {isReal ? t('addSpark.emptyChats') : t('addSpark.allAdded')}
           </div>
         ) : (
+          <>
           <div className="max-h-[264px] overflow-y-auto overscroll-contain rounded-lg border border-border bg-card p-2 shadow-xs">
             <div role="group" aria-label={t('addSpark.checkgroup')} className="grid grid-cols-2 gap-2">
               {candidates.map((candidate) => {
-              const active = selectedKeys.includes(candidate.key)
+              const locked = Boolean(candidate.alreadyAdded)
+              const active = locked || selectedKeys.includes(candidate.key)
               return (
                 <button
                   key={candidate.key}
                   type="button"
                   role="checkbox"
                   aria-checked={active}
+                  aria-disabled={locked || undefined}
+                  disabled={locked}
+                  title={locked ? t('addSpark.alreadyAdded') : undefined}
                   onClick={() => {
+                    if (locked) return
                     setSelectedKeys((current) =>
                       current.includes(candidate.key)
                         ? current.filter((key) => key !== candidate.key)
@@ -200,16 +207,24 @@ function AddSparkForm({
                     )
                     if (errors.friend) setErrors((prev) => ({ ...prev, friend: undefined }))
                   }}
-                  className={`flex h-15 cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 text-left transition-colors duration-150 ease-out outline-none focus-visible:ring-2 focus-visible:ring-ring/35 ${
-                    active
-                      ? 'border-brand-teal/50 bg-accent'
-                      : 'border-transparent bg-muted/50 hover:bg-accent/70'
+                  className={`flex h-15 items-center gap-2.5 rounded-lg border px-2.5 text-left transition-colors duration-150 ease-out outline-none focus-visible:ring-2 focus-visible:ring-ring/35 ${
+                    locked
+                      ? 'cursor-not-allowed border-transparent bg-muted/40 text-muted-foreground'
+                      : active
+                        ? 'cursor-pointer border-brand-teal/50 bg-accent'
+                        : 'cursor-pointer border-transparent bg-muted/50 hover:bg-accent/70'
                   }`}
                 >
-                  <Avatar name={candidate.name} tone={candidate.tone} size={32} src={candidate.avatar} />
+                  <span className={locked ? 'opacity-50 grayscale' : undefined}>
+                    <Avatar name={candidate.name} tone={candidate.tone} size={32} src={candidate.avatar} />
+                  </span>
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1.5">
-                      <span className="block truncate text-sm font-medium text-foreground">
+                      <span
+                        className={`block truncate text-sm font-medium ${
+                          locked ? 'text-muted-foreground' : 'text-foreground'
+                        }`}
+                      >
                         {candidate.name}
                       </span>
                       {candidate.isGroup && (
@@ -218,19 +233,30 @@ function AddSparkForm({
                           {t('addSpark.groupTag')}
                         </span>
                       )}
+                      {locked && (
+                        <span className="inline-flex shrink-0 items-center rounded-sm bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          {t('addSpark.alreadyAdded')}
+                        </span>
+                      )}
                       <StreakBadge candidate={candidate} />
                     </span>
                     {candidate.preview && (
-                      <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
+                      <span
+                        className={`mt-0.5 block truncate text-[12px] ${
+                          locked ? 'text-muted-foreground/70' : 'text-muted-foreground'
+                        }`}
+                      >
                         {candidate.preview}
                       </span>
                     )}
                   </span>
                   <span
                     className={`flex size-4 shrink-0 items-center justify-center rounded-[4px] transition-colors ${
-                      active
-                        ? 'bg-primary text-primary-foreground'
-                        : 'border border-border bg-card text-transparent'
+                      locked
+                        ? 'bg-muted-foreground/35 text-card/80'
+                        : active
+                          ? 'bg-primary text-primary-foreground'
+                          : 'border border-border bg-card text-transparent'
                     }`}
                     aria-hidden="true"
                   >
@@ -241,6 +267,12 @@ function AddSparkForm({
                   })}
                 </div>
               </div>
+          {candidates.length > 0 && candidates.every((candidate) => candidate.alreadyAdded) && (
+            <p className="m-0 text-[13px] text-muted-foreground">
+              {t('addSpark.allAlreadyAdded')}
+            </p>
+          )}
+          </>
         )}
         {errors.friend && (
           <p role="alert" className="m-0 text-[13px] text-destructive">
@@ -249,47 +281,43 @@ function AddSparkForm({
         )}
       </fieldset>
 
-      <div className="flex items-stretch gap-3">
-        <div className="flex w-32 shrink-0 flex-col justify-center rounded-lg bg-muted/50 p-3">
-          <TimeField
-            label={t('addSpark.timeLabel')}
-            value={time}
-            onChange={(next) => {
-              setTime(next)
-              if (errors.time) setErrors((prev) => ({ ...prev, time: undefined }))
-            }}
-            error={errors.time}
-          />
+      <TimePicker
+        label={t('addSpark.timeLabel')}
+        value={time}
+        onChange={(next) => {
+          setTime(next)
+          if (errors.time) setErrors((prev) => ({ ...prev, time: undefined }))
+        }}
+        error={errors.time}
+      />
+
+      <div className="flex flex-col gap-2">
+        <div>
+          <label htmlFor="first-message" className="block text-sm font-medium text-secondary-foreground">
+            {t('addSpark.messageLabel')}
+          </label>
+          <p className="m-0 text-[13px] text-muted-foreground">
+            {t('addSpark.messageHint')}
+          </p>
         </div>
 
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <div>
-            <label htmlFor="first-message" className="block text-sm font-medium text-secondary-foreground">
-              {t('addSpark.messageLabel')}
-            </label>
-            <p className="m-0 text-[13px] text-muted-foreground">
-              {t('addSpark.messageHint')}
-            </p>
-          </div>
-
-          <MessageEditor
-            id="first-message"
-            value={message}
-            onChange={(next) => {
-              setMessage(next)
-              if (errors.message) setErrors((prev) => ({ ...prev, message: undefined }))
-            }}
-            ariaInvalid={Boolean(errors.message)}
-            placeholder={t('addSpark.placeholder')}
-            hint={t('schedule.trimHint')}
-          />
-          {errors.message && (
-            <p role="alert" className="m-0 flex items-center gap-1.5 text-[13px] text-destructive">
-              <MessageSquareText className="size-4 shrink-0" aria-hidden="true" />
-              {errors.message}
-            </p>
-          )}
-        </div>
+        <MessageEditor
+          id="first-message"
+          value={message}
+          onChange={(next) => {
+            setMessage(next)
+            if (errors.message) setErrors((prev) => ({ ...prev, message: undefined }))
+          }}
+          ariaInvalid={Boolean(errors.message)}
+          placeholder={t('addSpark.placeholder')}
+          hint={t('schedule.trimHint')}
+        />
+        {errors.message && (
+          <p role="alert" className="m-0 flex items-center gap-1.5 text-[13px] text-destructive">
+            <MessageSquareText className="size-4 shrink-0" aria-hidden="true" />
+            {errors.message}
+          </p>
+        )}
       </div>
     </form>
   )
@@ -345,28 +373,27 @@ export function AddSparkModal({
   )
 
   const candidates: SparkCandidateOption[] = isReal
-    ? (chats ?? [])
-        .filter((chat) => !existingConversations.has(chat.conversationId))
-        .map((chat, index) => ({
-          key: chat.conversationId,
-          name: chat.name || t('addSpark.groupTag'),
-          douyinId: chat.peerUid ?? '',
-          tone: CHAT_TONES[index % CHAT_TONES.length],
-          conversationId: chat.conversationId,
-          conversationShortId: chat.conversationShortId,
-          conversationType: chat.conversationType,
-          avatar: chat.avatar,
-          isGroup: chat.isGroup,
-          preview: chat.lastMessage,
-          streak: chat.streakDays,
-          sparkStatus: chat.sparkStatus,
-          sparkStatusText: chat.sparkStatusText,
-          sparkStatusUntil: chat.sparkStatusUntil,
-        }))
+    ? (chats ?? []).map((chat, index) => ({
+        key: chat.conversationId,
+        name: chat.name || t('addSpark.groupTag'),
+        douyinId: chat.peerUid ?? '',
+        tone: CHAT_TONES[index % CHAT_TONES.length],
+        conversationId: chat.conversationId,
+        conversationShortId: chat.conversationShortId,
+        conversationType: chat.conversationType,
+        avatar: chat.avatar,
+        isGroup: chat.isGroup,
+        preview: chat.lastMessage,
+        alreadyAdded: existingConversations.has(chat.conversationId),
+        streak: chat.streakDays,
+        sparkStatus: chat.sparkStatus,
+        sparkStatusText: chat.sparkStatusText,
+        sparkStatusUntil: chat.sparkStatusUntil,
+      }))
     : []
 
   const hasCandidates = isReal
-    ? !loading && !loadError && candidates.length > 0
+    ? !loading && !loadError && candidates.some((candidate) => !candidate.alreadyAdded)
     : candidates.length > 0
 
   return (

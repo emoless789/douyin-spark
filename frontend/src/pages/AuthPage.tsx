@@ -6,7 +6,7 @@ import type { Theme } from '../lib/hooks'
 import { useI18n } from '../lib/i18n'
 import { EASE_IN, EASE_OUT, SPRING_POP, fadeUpItem, staggerContainer } from '../lib/motion'
 import { api, errorMessage } from '../lib/api'
-import type { AuthInput } from '../lib/useWorkspace'
+import type { AuthInput } from '../lib/useAppState'
 import type { ToastFn } from '../lib/types'
 import { BrandMark, Button, PasswordToggle } from '../components/ui'
 import { Input } from '../components/ui/input'
@@ -175,7 +175,8 @@ export function AuthPage({
           {mode === 'register' && (
             <motion.div
               key="auth-name-field"
-              className="flex flex-col gap-1.5 overflow-hidden"
+              // p-0.5 / -m-0.5 keep the 2px focus ring inside the clipped box without changing layout.
+              className="-m-0.5 flex flex-col gap-1.5 overflow-hidden p-0.5"
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: 'auto', transition: { duration: 0.3, ease: EASE_OUT } }}
               exit={{ opacity: 0, height: 0, transition: { duration: 0.2, ease: EASE_IN } }}

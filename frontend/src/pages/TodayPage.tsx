@@ -5,7 +5,6 @@ import {
   CircleCheck,
   Plus,
   Send,
-  ShieldCheck,
   TrendingUp,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
@@ -150,10 +149,6 @@ export function TodayPage({
           subtitle={t('today.subtitle', { date: dateLabel, status: statusLine })}
           actions={
             <>
-              <Link to="/schedules" className={`${buttonStyles('secondary', 'base')} no-underline`}>
-                <CalendarClock aria-hidden="true" />
-                {t('common.managePlan')}
-              </Link>
               <Link to="/sparks" className={`${buttonStyles('brand', 'base')} no-underline`}>
                 <Plus aria-hidden="true" />
                 {t('common.addGuard')}
@@ -246,13 +241,6 @@ export function TodayPage({
                       {t('today.toFriend')} <span className="font-medium text-foreground">{next.spark.name}</span>
                     </span>
                   </span>
-                  <span className="h-3 w-px bg-border" aria-hidden="true" />
-                  <span>
-                    {t('today.rotation', {
-                      current: (next.schedule.nextIndex % next.schedule.messages.length) + 1,
-                      total: next.schedule.messages.length,
-                    })}
-                  </span>
                 </div>
 
                 <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -267,7 +255,7 @@ export function TodayPage({
                     </button>
                   )}
                   <Link
-                    to="/schedules"
+                    to="/sparks"
                     className={`${buttonStyles('secondary', 'base')} no-underline`}
                   >
                     {t('common.adjustPlan')}
@@ -284,9 +272,6 @@ export function TodayPage({
                 <div className="mt-4 flex flex-wrap gap-2">
                   <Link to="/sparks" className={`${buttonStyles('brand', 'base')} no-underline`}>
                     {t('today.goResume')}
-                  </Link>
-                  <Link to="/schedules" className={`${buttonStyles('secondary', 'base')} no-underline`}>
-                    {t('today.viewAllPlans')}
                   </Link>
                 </div>
               </div>
@@ -324,7 +309,7 @@ export function TodayPage({
                 title={t('today.emptyTitle')}
                 description={t('today.emptyDesc')}
                 action={
-                  <Link to="/schedules" className={`${buttonStyles('secondary', 'sm')} no-underline`}>
+                  <Link to="/sparks" className={`${buttonStyles('secondary', 'sm')} no-underline`}>
                     {t('today.emptyAction')}
                   </Link>
                 }
@@ -496,13 +481,6 @@ export function TodayPage({
               </motion.ul>
             )}
           </Card>
-
-          <div className="flex items-start gap-2.5 rounded-xl bg-muted/50 px-4 py-3.5 text-[13px] leading-5 text-secondary-foreground shadow-xs">
-            <ShieldCheck className="mt-0.5 size-4 shrink-0 text-brand-strong" aria-hidden="true" />
-            <p className="m-0">
-              {t('today.note')}
-            </p>
-          </div>
         </motion.div>
       </motion.div>
     </motion.div>

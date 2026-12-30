@@ -128,7 +128,7 @@ function StickerPicker({
   return (
     <div
       className={cn(
-        'overflow-hidden rounded-md border border-border bg-card shadow-xs',
+        'flex flex-1 flex-col overflow-hidden rounded-md border border-border bg-card shadow-xs',
         invalid && 'border-destructive ring-[3px] ring-destructive/20',
       )}
     >
@@ -185,9 +185,9 @@ function StickerPicker({
         )}
       </div>
 
-      <div className="max-h-[216px] overflow-y-auto overscroll-contain p-2">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
         {loading ? (
-          <div className="flex items-center justify-center gap-2 py-6 text-[13px] text-muted-foreground">
+          <div className="flex h-full items-center justify-center gap-2 text-[13px] text-muted-foreground">
             <Spinner className="size-4" />
             {t('message.loading')}
           </div>
@@ -373,64 +373,66 @@ export function MessageEditor({
   return (
     <div className="flex flex-col gap-2">
       <ModeSwitch mode={mode} onChange={switchMode} />
-      <AnimatePresence mode="wait" initial={false}>
-        {mode === 'text' ? (
-          <motion.div
-            key="text"
-            {...PANEL_MOTION}
-            transition={PANEL_TRANSITION}
-            className="flex flex-col gap-2"
-          >
-            <textarea
-              id={id}
-              value={textDraft}
-              rows={compact ? 2 : 3}
-              maxLength={200}
-              aria-label={ariaLabel}
-              aria-invalid={ariaInvalid ? true : undefined}
-              placeholder={placeholder ?? t('schedule.placeholder')}
-              onChange={(event) => {
-                setTextDraft(event.target.value)
-                onChange(event.target.value)
-              }}
-              className={cn(
-                'block w-full resize-y rounded-md border-0 bg-muted/50 px-2.5 py-2 text-sm leading-5 text-foreground shadow-xs outline-none transition-shadow duration-150 placeholder:text-muted-foreground hover:bg-accent focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/35',
-                compact ? 'min-h-[60px]' : 'min-h-[84px]',
-                ariaInvalid && 'border-destructive ring-[3px] ring-destructive/20',
+      <div className="flex h-[259px] flex-col">
+        <AnimatePresence mode="wait" initial={false}>
+          {mode === 'text' ? (
+            <motion.div
+              key="text"
+              {...PANEL_MOTION}
+              transition={PANEL_TRANSITION}
+              className="flex min-h-0 flex-1 flex-col gap-2"
+            >
+              <textarea
+                id={id}
+                value={textDraft}
+                rows={compact ? 2 : 3}
+                maxLength={200}
+                aria-label={ariaLabel}
+                aria-invalid={ariaInvalid ? true : undefined}
+                placeholder={placeholder ?? t('schedule.placeholder')}
+                onChange={(event) => {
+                  setTextDraft(event.target.value)
+                  onChange(event.target.value)
+                }}
+                className={cn(
+                  'block w-full flex-1 resize-none rounded-md border-0 bg-muted/50 px-2.5 py-2 text-sm leading-5 text-foreground shadow-xs outline-none transition-shadow duration-150 placeholder:text-muted-foreground hover:bg-accent focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/35',
+                  compact ? 'min-h-[60px]' : 'min-h-[84px]',
+                  ariaInvalid && 'border-destructive ring-[3px] ring-destructive/20',
+                )}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className={cn('text-[12px] leading-4', ariaInvalid ? 'text-destructive' : 'text-muted-foreground')}>
+                  {ariaInvalid ? t('schedule.emptyItem') : (hint ?? t('schedule.trimHint'))}
+                </span>
+                <span className="tabular-nums text-[12px] leading-4 text-muted-foreground">
+                  {textDraft.length} / 200
+                </span>
+              </div>
+            </motion.div>
+          ) : (
+            <motion.div
+              key="sticker"
+              {...PANEL_MOTION}
+              transition={PANEL_TRANSITION}
+              className="flex min-h-0 flex-1 flex-col gap-2"
+            >
+              <StickerPicker
+                value={stickerDraft}
+                invalid={ariaInvalid}
+                onChange={(next) => {
+                  setStickerDraft(next)
+                  onChange(next)
+                }}
+              />
+              {ariaInvalid && (
+                <p role="alert" className="m-0 text-[12px] leading-4 text-destructive">
+                  {t('message.errSticker')}
+                </p>
               )}
-            />
-            <div className="flex items-center justify-between gap-2">
-              <span className={cn('text-[12px] leading-4', ariaInvalid ? 'text-destructive' : 'text-muted-foreground')}>
-                {ariaInvalid ? t('schedule.emptyItem') : (hint ?? t('schedule.trimHint'))}
-              </span>
-              <span className="tabular-nums text-[12px] leading-4 text-muted-foreground">
-                {textDraft.length} / 200
-              </span>
-            </div>
-          </motion.div>
-        ) : (
-          <motion.div
-            key="sticker"
-            {...PANEL_MOTION}
-            transition={PANEL_TRANSITION}
-            className="flex flex-col gap-2"
-          >
-            <StickerPicker
-              value={stickerDraft}
-              invalid={ariaInvalid}
-              onChange={(next) => {
-                setStickerDraft(next)
-                onChange(next)
-              }}
-            />
-            {ariaInvalid && (
-              <p role="alert" className="m-0 text-[12px] leading-4 text-destructive">
-                {t('message.errSticker')}
-              </p>
-            )}
-          </motion.div>
-        )}
-      </AnimatePresence>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
     </div>
   )
 }

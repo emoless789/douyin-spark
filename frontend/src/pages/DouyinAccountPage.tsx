@@ -19,6 +19,7 @@ const METHOD_LABEL_KEYS: Record<DouyinAccount['method'], TranslationKey> = {
   qr: 'settings.methodQr',
   password: 'settings.methodPassword',
   sms: 'settings.methodSms',
+  playwright: 'settings.methodPlaywright',
 }
 
 export function DouyinAccountPage({
@@ -66,6 +67,7 @@ export function DouyinAccountPage({
       <ConnectPanel
         onComplete={handleConnect}
         ctaLabel={douyin ? t('settings.modalConnectCta') : t('douyin.connectCta')}
+        toast={toast}
       />
     </Modal>
   )
@@ -207,12 +209,14 @@ export function DouyinAccountPage({
           </>
         }
       >
-        <div className="flex items-start gap-2.5 rounded-lg bg-warning/10 px-3 py-2.5 text-[13px] leading-5 text-warning">
-          <Unplug className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <p className="m-0">
-            {t('settings.modalDisconnectWarning', { count: activeCount })}
-          </p>
-        </div>
+        {activeCount > 0 && (
+          <div className="flex items-start gap-2.5 rounded-lg bg-warning/10 px-3 py-2.5 text-[13px] leading-5 text-warning">
+            <Unplug className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <p className="m-0">
+              {t('settings.modalDisconnectWarning', { count: activeCount })}
+            </p>
+          </div>
+        )}
       </Modal>
     </motion.div>
   )

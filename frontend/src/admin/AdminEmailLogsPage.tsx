@@ -17,6 +17,7 @@ const FILTERS: ReadonlyArray<[StatusFilter, TranslationKey]> = [
 
 const PURPOSE_KEY: Record<string, TranslationKey> = {
   register: 'admin.emailLogs.purposeRegister',
+  email_change: 'admin.emailLogs.purposeChangeEmail',
   test: 'admin.emailLogs.purposeTest',
 }
 

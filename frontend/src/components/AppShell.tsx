@@ -4,13 +4,13 @@ import { Link } from 'react-router-dom'
 import { AnimatePresence, motion } from 'motion/react'
 import { EASE_IN, EASE_OUT, SPRING_POP, SPRING_SOFT, pageVariants } from '../lib/motion'
 import {
-  CalendarClock,
   ChevronRight,
   Clock3,
   History,
   Languages,
   LogOut,
   Menu,
+  MonitorSmartphone,
   Moon,
   Settings2,
   Sun,
@@ -18,11 +18,12 @@ import {
   UsersRound,
   X,
 } from 'lucide-react'
-import type { Theme } from '../lib/hooks'
+import type { ThemePreference } from '../lib/hooks'
 import { useI18n } from '../lib/i18n'
 import type { TranslationKey } from '../lib/i18n'
 import type { DouyinAccount, User, View } from '../lib/types'
 import { Avatar, BrandMark } from './ui'
+import { DropdownMenu } from './ui/dropdown'
 
 const NAV_ITEMS: Array<{
   id: View
@@ -32,7 +33,6 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'today', labelKey: 'nav.today', icon: Clock3, group: 'work' },
   { id: 'sparks', labelKey: 'nav.sparks', icon: UsersRound, group: 'work' },
-  { id: 'schedules', labelKey: 'nav.schedules', icon: CalendarClock, group: 'work' },
   { id: 'history', labelKey: 'nav.history', icon: History, group: 'work' },
   { id: 'settings', labelKey: 'nav.settings', icon: Settings2, group: 'system' },
 ]
@@ -40,35 +40,99 @@ const NAV_ITEMS: Array<{
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
+function ThemeMenu({
+  preference,
+  onSetTheme,
+  triggerClassName,
+  side = 'bottom',
+  align = 'end',
+}: {
+  preference: ThemePreference
+  onSetTheme: (preference: ThemePreference) => void
+  triggerClassName: string
+  side?: 'top' | 'bottom'
+  align?: 'start' | 'end'
+}) {
+  const { t } = useI18n()
+  const options = [
+    {
+      value: 'system' as const,
+      label: t('settings.appearanceSystem'),
+      icon: <MonitorSmartphone aria-hidden="true" />,
+    },
+    { value: 'light' as const, label: t('settings.appearanceLight'), icon: <Sun aria-hidden="true" /> },
+    { value: 'dark' as const, label: t('settings.appearanceDark'), icon: <Moon aria-hidden="true" /> },
+  ]
+  const current = options.find((option) => option.value === preference) ?? options[0]
+  return (
+    <DropdownMenu
+      options={options}
+      value={preference}
+      onSelect={onSetTheme}
+      triggerLabel={current.label}
+      triggerIcon={current.icon}
+      ariaLabel={t('settings.appearance')}
+      triggerClassName={triggerClassName}
+      side={side}
+      align={align}
+    />
+  )
+}
+
+function LanguageMenu({
+  triggerClassName,
+  side = 'bottom',
+  align = 'end',
+}: {
+  triggerClassName: string
+  side?: 'top' | 'bottom'
+  align?: 'start' | 'end'
+}) {
+  const { locale, setLocale, t } = useI18n()
+  const options = [
+    { value: 'zh' as const, label: '中文', icon: <Languages aria-hidden="true" /> },
+    { value: 'en' as const, label: 'English', icon: <Languages aria-hidden="true" /> },
+  ]
+  const current = options.find((option) => option.value === locale) ?? options[0]
+  return (
+    <DropdownMenu
+      options={options}
+      value={locale}
+      onSelect={setLocale}
+      triggerLabel={current.label}
+      triggerIcon={current.icon}
+      ariaLabel={t('settings.language')}
+      triggerClassName={triggerClassName}
+      side={side}
+      align={align}
+    />
+  )
+}
+
 function AccountFooter({
   user,
-  theme,
-  onToggleTheme,
+  preference,
+  onSetTheme,
   onLogout,
 }: {
   user: User
-  theme: Theme
-  onToggleTheme: () => void
+  preference: ThemePreference
+  onSetTheme: (preference: ThemePreference) => void
   onLogout: () => void
 }) {
-  const { locale, toggleLocale, t } = useI18n()
+  const { t } = useI18n()
   const rowClass =
     'flex min-h-8 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium text-secondary-foreground transition-colors hover:bg-accent hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/35 [&_svg]:size-4 [&_svg]:text-muted-foreground'
   return (
     <div className="mt-3 flex flex-col gap-2 border-t border-border pt-3">
-      <button type="button" onClick={onToggleTheme} className={rowClass}>
-        {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
-        {theme === 'dark' ? t('common.switchThemeLight') : t('common.switchThemeDark')}
-      </button>
-      <button
-        type="button"
-        aria-label={t('common.switchLanguage')}
-        onClick={toggleLocale}
-        className={rowClass}
-      >
-        <Languages aria-hidden="true" />
-        {locale === 'zh' ? 'English' : '中文'}
-      </button>
+      <ThemeMenu
+        preference={preference}
+        onSetTheme={onSetTheme}
+        triggerClassName={rowClass}
+        side="top"
+        align="start"
+      />
+      <LanguageMenu triggerClassName={rowClass} side="top" align="start" />
       <div className="flex items-center gap-2.5 px-1.5">
         <Avatar name={user.name} tone="moss" size={32} />
         <div className="min-w-0 flex-1">
@@ -91,33 +155,22 @@ function AccountFooter({
 
 function TopbarControls({
   user,
-  theme,
-  onToggleTheme,
+  preference,
+  onSetTheme,
   onLogout,
 }: {
   user: User
-  theme: Theme
-  onToggleTheme: () => void
+  preference: ThemePreference
+  onSetTheme: (preference: ThemePreference) => void
   onLogout: () => void
 }) {
-  const { locale, toggleLocale, t } = useI18n()
+  const { t } = useI18n()
   const buttonClass =
     'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-secondary-foreground transition-colors hover:bg-accent hover:text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/35 [&_svg]:size-4 [&_svg]:text-muted-foreground'
   return (
     <>
-      <button type="button" onClick={onToggleTheme} className={buttonClass}>
-        {theme === 'dark' ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
-        {theme === 'dark' ? t('common.switchThemeLight') : t('common.switchThemeDark')}
-      </button>
-      <button
-        type="button"
-        aria-label={t('common.switchLanguage')}
-        onClick={toggleLocale}
-        className={buttonClass}
-      >
-        <Languages aria-hidden="true" />
-        {locale === 'zh' ? 'English' : '中文'}
-      </button>
+      <ThemeMenu preference={preference} onSetTheme={onSetTheme} triggerClassName={buttonClass} />
+      <LanguageMenu triggerClassName={buttonClass} />
       <span className="mx-1.5 h-5 w-px bg-border" aria-hidden="true" />
       <Link
         to="/settings#spark-account"
@@ -144,6 +197,7 @@ function SidebarBody({
   view,
   douyin,
   onNavigate,
+  onRequireDouyin,
   onClose,
   closeRef,
   scope,
@@ -151,19 +205,31 @@ function SidebarBody({
   view: View
   douyin: DouyinAccount | null
   onNavigate?: () => void
+  onRequireDouyin?: () => void
   onClose?: () => void
   closeRef?: RefObject<HTMLButtonElement | null>
   scope: 'desktop' | 'drawer'
 }) {
   const { t } = useI18n()
-  const renderItem = (id: View, label: string, Icon: typeof Clock3) => {
+  const renderItem = (id: View, label: string, Icon: typeof Clock3, requiresDouyin = false) => {
     const active = view === id
+    const locked = requiresDouyin && !douyin
     return (
       <Link
         key={id}
         to={`/${id}`}
         aria-current={active ? 'page' : undefined}
-        onClick={onNavigate}
+        aria-disabled={locked || undefined}
+        onClick={(event) => {
+          // Guard items are only meaningful with a connected Douyin account: keep the
+          // user on the current page and explain why nothing opened.
+          if (locked) {
+            event.preventDefault()
+            onRequireDouyin?.()
+            return
+          }
+          onNavigate?.()
+        }}
         className={`relative isolate flex min-h-9 items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium no-underline transition-colors duration-200 ease-out outline-none focus-visible:ring-2 focus-visible:ring-ring/35 [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:transition-transform [&_svg]:duration-300 ${
           active
             ? 'text-foreground [&_svg]:scale-110 [&_svg]:text-brand-strong'
@@ -259,7 +325,7 @@ function SidebarBody({
       <nav aria-label={t('nav.main')} className="mt-5 flex flex-1 flex-col gap-0.5 overflow-y-auto">
         <p className="m-0 px-2.5 pb-1 pt-1 text-[12px] font-medium text-secondary-foreground">{t('nav.groupWork')}</p>
         {NAV_ITEMS.filter((item) => item.group === 'work').map((item) =>
-          renderItem(item.id, t(item.labelKey), item.icon),
+          renderItem(item.id, t(item.labelKey), item.icon, true),
         )}
         <p className="m-0 px-2.5 pb-1 pt-5 text-[12px] font-medium text-secondary-foreground">{t('nav.groupSystem')}</p>
         {NAV_ITEMS.filter((item) => item.group === 'system').map((item) =>
@@ -274,17 +340,19 @@ export function AppShell({
   view,
   user,
   douyin,
-  theme,
-  onToggleTheme,
+  themePreference,
+  onSetTheme,
   onLogout,
+  onRequireDouyin,
   children,
 }: {
   view: View
   user: User
   douyin: DouyinAccount | null
-  theme: Theme
-  onToggleTheme: () => void
+  themePreference: ThemePreference
+  onSetTheme: (preference: ThemePreference) => void
   onLogout: () => void
+  onRequireDouyin: () => void
   children: ReactNode
 }) {
   const { t } = useI18n()
@@ -346,15 +414,15 @@ export function AppShell({
       </a>
 
       <aside className="sticky top-0 hidden h-dvh w-[244px] shrink-0 flex-col border-r border-border bg-sidebar px-3 py-4 lg:flex">
-        <SidebarBody view={view} douyin={douyin} scope="desktop" />
+        <SidebarBody view={view} douyin={douyin} onRequireDouyin={onRequireDouyin} scope="desktop" />
       </aside>
 
       <div className="min-w-0 flex-1">
         <header className="sticky top-0 z-30 hidden h-14 items-center justify-end gap-1 border-b border-border bg-background px-6 lg:flex xl:px-8">
           <TopbarControls
             user={user}
-            theme={theme}
-            onToggleTheme={onToggleTheme}
+            preference={themePreference}
+            onSetTheme={onSetTheme}
             onLogout={onLogout}
           />
         </header>
@@ -442,14 +510,15 @@ export function AppShell({
                 view={view}
                 douyin={douyin}
                 onNavigate={() => setDrawerOpen(false)}
+                onRequireDouyin={onRequireDouyin}
                 onClose={() => setDrawerOpen(false)}
                 closeRef={closeRef}
                 scope="drawer"
               />
               <AccountFooter
                 user={user}
-                theme={theme}
-                onToggleTheme={onToggleTheme}
+                preference={themePreference}
+                onSetTheme={onSetTheme}
                 onLogout={onLogout}
               />
             </motion.div>

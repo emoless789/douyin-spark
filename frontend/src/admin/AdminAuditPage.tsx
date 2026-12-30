@@ -17,6 +17,7 @@ const ACTION_KEY: Record<string, TranslationKey> = {
   'schedule.toggle': 'admin.audit.act.scheduleToggle',
   'email.update': 'admin.audit.act.emailUpdate',
   'email.test': 'admin.audit.act.emailTest',
+  'settings.update': 'admin.audit.act.settingsUpdate',
 }
 
 const PAGE_SIZE = 50

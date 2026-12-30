@@ -1,10 +1,21 @@
 import axios, { AxiosError } from 'axios'
 import { getActiveLocale, translate } from './i18n'
 import type { TranslationKey } from './i18n'
-import type { AppState, DouyinAccount, SparkMessage, SparkStatus, User } from './types'
+import type {
+  AppState,
+  DouyinAccount,
+  DouyinLoginMethod,
+  SparkMessage,
+  SparkStatus,
+} from './types'
 
 const configuredBase = (__API_BASE_URL__ ?? '').trim()
 const BASE_URL = (configuredBase || '/api').replace(/\/+$/, '') || '/api'
+
+/** URL of the Server-Sent Events stream (`/api/events` by default). */
+export function eventsUrl(): string {
+  return `${BASE_URL}/events`
+}
 
 function t(key: TranslationKey, vars?: Record<string, string | number>): string {
   return translate(getActiveLocale(), key, vars)
@@ -68,24 +79,91 @@ export interface Health {
   version: string
   signer: boolean
   signer_bdms?: string | null
+  /** Which sign-in methods the connect panel should offer (admin-tunable). */
+  loginMethods?: Partial<Record<DouyinLoginMethod, boolean>>
+  /** Optional Playwright login worker state; IM sending is protocol-only. */
+  playwright?: {
+    ready: boolean
+    worker: boolean
+    browser?: string | null
+    error?: string | null
+  }
+}
+
+/** Snapshot of a Playwright browser sign-in (`/douyin/playwright`). */
+export interface PlaywrightLoginSnapshot {
+  /** starting | waiting | done | error | cancelled | timeout | replaced */
+  status: string
+  description: string
+  account?: DouyinAccount
 }
 
 export interface QrStatus {
-  status: 'new' | 'scanned' | 'confirmed' | 'done' | 'expired' | 'error' | 'timeout' | string
+  status: 'new' | 'scanned' | 'verify' | 'confirmed' | 'done' | 'expired' | 'error' | 'timeout' | string
   description: string
-  /** Unix seconds. */
+  /** True while Douyin is throttling login attempts for this flow (error_code=7). */
+  rate_limited?: boolean
+  /** Unix seconds (Douyin's clock). */
   expires_at: number
+  /** Seconds left on this QR image, measured on the server. */
+  expires_in_secs?: number
   qr_serial: number
   account?: DouyinAccount
+  /** Present while Douyin's 2046 second verification can be completed via SMS. */
+  verify?: {
+    ways: string[]
+    sms_mobile?: string
+    sms_available: boolean
+    /** True when Douyin offers `qr_code_verify` (scan with the original logged-in device). */
+    qr_available?: boolean
+    /** State of the original-device verification QR once it has been started. */
+    qr?: QrVerifyCode
+  }
 }
+
+export interface QrVerifyCode {
+  status: 'new' | 'scanned' | 'confirmed' | 'refused' | 'expired' | 'error' | string
+  description: string
+  image_serial?: number
+}
+
+export interface QrSendCodeResult {
+  ok: boolean
+  mobile?: string
+  retry_after: number
+  verify_way: string
+  message: string
+}
+
+export interface QrValidateResult {
+  ok: boolean
+  wrong_code: boolean
+  message: string
+}
+
+export interface SmsSendResult {
+  ok: boolean
+  /** Seconds to wait before another send request is allowed. */
+  retry_after: number
+  message: string
+}
+
+/** Result of a primary SMS login (`/douyin/sms/login`) or its status poll. */
+export interface SmsLoginSnapshot {
+  /** `verify` when Douyin answered 2046 and needs second-step verification. */
+  status: 'verify' | 'done' | 'error' | 'sent' | string
+  description: string
+  verify?: QrStatus['verify']
+  account?: DouyinAccount
+}
+
 
 export interface AddSparkPayload {
   name: string
   douyinId: string
   tone: string
   time: string
-  days: number[]
-  messages: SparkMessage[]
+  message: SparkMessage
   enabled?: boolean
   conversationId?: string
   conversationShortId?: string
@@ -99,9 +177,22 @@ export interface AddSparkPayload {
 
 export interface SaveSchedulePayload {
   time: string
-  days: number[]
-  messages: SparkMessage[]
+  message: SparkMessage
   enabled: boolean
+}
+
+export interface BatchSendResult {
+  scheduleId: string
+  sparkId: string
+  name: string
+  /** `sent`, `failed`, or `skipped` when the plan/message was missing. */
+  status: 'sent' | 'failed' | 'skipped'
+  error?: string
+}
+
+export interface BatchSendResponse {
+  state: AppState
+  results: BatchSendResult[]
 }
 
 export interface DouyinSticker {
@@ -156,41 +247,18 @@ export interface DouyinChatsResponse {
   chats: DouyinChat[]
 }
 
-export interface DouyinMessage {
-  serverMessageId: string
-  index: string
-  senderUid: string
-  senderSecUid?: string
-  messageType: number
-  text: string
-  time: number
-  isMine: boolean
-}
-
-export interface DouyinMessagePage {
-  messages: DouyinMessage[]
-  nextCursor: string
-  hasMore: boolean
-}
-
-export interface DouyinMessagesParams {
-  conversationId: string
-  conversationType: number
-  conversationShortId: string
-  cursor?: string
-  limit?: number
-}
-
 const data = <T>(request: Promise<{ data: T }>): Promise<T> => request.then((response) => response.data)
 
 export const api = {
   health: () => data<Health>(http.get('/health')),
 
-  workspace: () => data<AppState>(http.get('/workspace')),
+  state: () => data<AppState>(http.get('/state')),
   register: (payload: { name: string; email: string; password: string; code?: string }) =>
     data<AppState>(http.post('/auth/register', payload)),
   sendEmailCode: (email: string) =>
     data<{ ok: boolean; expiresInSeconds: number }>(http.post('/auth/email-code', { email })),
+  sendEmailChangeCode: (email: string) =>
+    data<{ ok: boolean; expiresInSeconds: number }>(http.post('/auth/email-change-code', { email })),
   login: (payload: { email: string; password: string }) =>
     data<AppState>(http.post('/auth/login', payload)),
   logout: () => data<{ ok: boolean }>(http.post('/auth/logout')),
@@ -199,11 +267,11 @@ export const api = {
   deleteAccount: (password: string) =>
     data<{ ok: boolean }>(http.delete('/auth/account', { data: { password } })),
 
-  updateProfile: (payload: User) => data<AppState>(http.patch('/workspace/profile', payload)),
+  updateProfile: (payload: { name: string; email: string; code?: string }) =>
+    data<AppState>(http.patch('/state/profile', payload)),
   updatePrefs: (payload: Partial<{ notifyFailure: boolean; notifySummary: boolean }>) =>
-    data<AppState>(http.patch('/workspace/prefs', payload)),
+    data<AppState>(http.patch('/state/prefs', payload)),
 
-  addSpark: (payload: AddSparkPayload) => data<AppState>(http.post('/sparks', payload)),
   addSparks: (sparks: AddSparkPayload[]) =>
     data<AppState>(http.post('/sparks/batch', { sparks })),
   saveSchedule: (id: string, payload: SaveSchedulePayload) =>
@@ -212,28 +280,53 @@ export const api = {
     data<AppState>(
       http.post(`/schedules/${encodeURIComponent(id)}/toggle`, { enabled }),
     ),
+  toggleSchedules: (scheduleIds: string[], enabled: boolean) =>
+    data<AppState>(http.post('/schedules/batch/toggle', { scheduleIds, enabled })),
+  saveSchedules: (scheduleIds: string[], payload: SaveSchedulePayload) =>
+    data<AppState>(http.put('/schedules/batch', { scheduleIds, ...payload })),
   sendNow: (id: string) =>
     data<AppState>(http.post(`/schedules/${encodeURIComponent(id)}/send`)),
+  sendNowBatch: (scheduleIds: string[]) =>
+    data<BatchSendResponse>(
+      http.post('/schedules/batch/send', { scheduleIds }, { timeout: 120_000 }),
+    ),
+  deleteSparks: (sparkIds: string[]) =>
+    data<AppState>(http.post('/sparks/batch/delete', { sparkIds })),
   retryDelivery: (id: string) =>
     data<AppState>(http.post(`/deliveries/${encodeURIComponent(id)}/retry`)),
 
   disconnectDouyin: () => data<AppState>(http.delete('/douyin')),
   passwordLogin: (payload: { account: string; password: string }) =>
     data<AppState>(http.post('/douyin/password', payload)),
+  playwrightLoginStart: () =>
+    data<PlaywrightLoginSnapshot>(http.post('/douyin/playwright')),
+  playwrightLoginStatus: () =>
+    data<PlaywrightLoginSnapshot>(http.get('/douyin/playwright/status')),
+  playwrightLoginCancel: () =>
+    data<{ ok: boolean }>(http.delete('/douyin/playwright')),
+  sendDouyinSmsCode: (mobile: string) =>
+    data<SmsSendResult>(http.post('/douyin/sms/send_code', { mobile })),
+  douyinSmsLogin: (payload: { mobile: string; code: string }) =>
+    data<SmsLoginSnapshot>(http.post('/douyin/sms/login', payload)),
+  smsLoginStatus: () => data<SmsLoginSnapshot>(http.get('/douyin/sms/login/status')),
+  sendDouyinSmsVerifyCode: () =>
+    data<QrSendCodeResult>(http.post('/douyin/sms/verify/send_code')),
+  validateDouyinSmsVerifyCode: (code: string) =>
+    data<QrValidateResult>(http.post('/douyin/sms/verify/validate_code', { code })),
+  smsVerifyStart: () => data<SmsLoginSnapshot>(http.post('/douyin/sms/verify/qr/start')),
+  smsVerifyImageUrl: (serial: number) =>
+    `${BASE_URL}/douyin/sms/verify/qr/image?serial=${serial}`,
   qrStart: () => data<QrStatus>(http.post('/douyin/qr')),
   qrStatus: () => data<QrStatus>(http.get('/douyin/qr/status')),
   qrCancel: () => data<{ ok: boolean }>(http.delete('/douyin/qr')),
+  qrSendCode: () => data<QrSendCodeResult>(http.post('/douyin/qr/send_code')),
+  qrValidateCode: (code: string) => data<QrValidateResult>(http.post('/douyin/qr/validate_code', { code })),
   qrImageUrl: (serial: number) => `${BASE_URL}/douyin/qr/image?serial=${serial}`,
+  qrVerifyStart: () => data<QrStatus>(http.post('/douyin/qr/verify/start')),
+  qrVerifyImageUrl: (serial: number) =>
+    `${BASE_URL}/douyin/qr/verify/image?serial=${serial}`,
 
   douyinChats: (limit = 100) =>
     data<DouyinChatsResponse>(http.get('/douyin/chats', { params: { limit } })),
   douyinStickers: () => data<DouyinStickersResponse>(http.get('/douyin/stickers')),
-  douyinMessages: (params: DouyinMessagesParams) =>
-    data<DouyinMessagePage>(http.get('/douyin/chats/messages', { params })),
-  markDouyinChatRead: (payload: {
-    conversationId: string
-    conversationType: number
-    conversationShortId: string
-    readIndex: string
-  }) => data<{ ok: boolean }>(http.post('/douyin/chats/read', payload)),
 }

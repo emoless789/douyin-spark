@@ -1,4 +1,4 @@
-export type View = 'today' | 'sparks' | 'schedules' | 'history' | 'douyin' | 'settings'
+export type View = 'today' | 'sparks' | 'history' | 'douyin' | 'settings'
 
 export type SparkTone = 'moss' | 'sky' | 'clay' | 'plum' | 'teal' | 'stone'
 
@@ -7,7 +7,7 @@ export type SparkStatus = 'none' | 'lit' | 'unlit' | 'rekindling' | 'pending'
 
 export type DeliveryStatus = 'sent' | 'failed'
 
-export type DouyinLoginMethod = 'qr' | 'password' | 'sms'
+export type DouyinLoginMethod = 'qr' | 'password' | 'sms' | 'playwright'
 
 export interface Spark {
   id: string
@@ -41,7 +41,7 @@ export interface StickerMessage {
   height?: number
 }
 
-/** One scheduled message: plain custom text or a Douyin sticker. */
+/** The message a schedule sends: plain custom text or a Douyin sticker. */
 export type SparkMessage = string | StickerMessage
 
 export interface Schedule {
@@ -49,11 +49,9 @@ export interface Schedule {
   sparkId: string
   /** 24-hour time in HH:mm */
   time: string
-  /** JavaScript day indexes (0 = Sunday) */
-  days: number[]
-  messages: SparkMessage[]
+  /** The fixed message sent every day this plan fires. */
+  message: SparkMessage
   enabled: boolean
-  nextIndex: number
   createdAt: number
   /** Schedules only fire for slots after this moment, so re-enabling never sends retroactively. */
   enabledAt: number
@@ -97,6 +95,8 @@ export interface AppState {
   history: Delivery[]
   prefs: Prefs
   startedAt: number
+  /** Seconds between fallback sync polls; set by the admin console. */
+  fallbackPollSecs?: number
 }
 
 export interface ToastOptions {

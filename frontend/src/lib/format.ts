@@ -16,7 +16,6 @@ const MONTHS_EN = [
   'Nov',
   'Dec',
 ]
-export const WEEKDAYS_MON_FIRST = [1, 2, 3, 4, 5, 6, 0] as const
 
 function weekdayName(day: number, locale: Locale): string {
   return translate(locale, `weekday.${day}` as TranslationKey)
@@ -42,16 +41,11 @@ export function nowMs(): number {
   return Date.now()
 }
 
-export function toMinutes(time: string): number {
-  const [hours, minutes] = time.split(':').map(Number)
-  return (hours || 0) * 60 + (minutes || 0)
-}
-
 export function timeLabel(time: string): string {
   return time.slice(0, 5)
 }
 
-export function dateKey(date: Date): string {
+function dateKey(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
 }
 
@@ -109,22 +103,16 @@ export function formatSentStamp(
   return stamp(new Date(timestamp), new Date(now), locale)
 }
 
-export function formatCountdown(ms: number, locale: Locale = 'zh'): string {
-  const total = Math.max(0, Math.floor(ms / 1000))
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const seconds = total % 60
-  if (hours > 0) {
-    return translate(locale, 'countdown.hours', {
-      hours: pad2(hours),
-      minutes: pad2(minutes),
-      seconds: pad2(seconds),
-    })
+export function formatFullDateTime(
+  timestamp: number,
+  locale: Locale = 'zh',
+): string {
+  const date = new Date(timestamp)
+  const hmss = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
+  if (locale === 'zh') {
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hmss}`
   }
-  return translate(locale, 'countdown.minutes', {
-    minutes: pad2(minutes),
-    seconds: pad2(seconds),
-  })
+  return `${MONTHS_EN[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()} ${hmss}`
 }
 
 export function shortCountdown(ms: number): string {
@@ -136,30 +124,20 @@ export function shortCountdown(ms: number): string {
   return `${pad2(minutes)}:${pad2(seconds)}`
 }
 
-export function daysSince(startedAt: number, now: number): number {
-  const start = new Date(startedAt)
-  start.setHours(0, 0, 0, 0)
-  const today = new Date(now)
-  today.setHours(0, 0, 0, 0)
-  return Math.max(1, Math.round((today.getTime() - start.getTime()) / 86_400_000) + 1)
-}
-
 export function todaySlot(schedule: Schedule, now: number): Date | null {
   const date = new Date(now)
-  if (!schedule.days.includes(date.getDay())) return null
   const [hours, minutes] = schedule.time.split(':').map(Number)
   date.setHours(hours || 0, minutes || 0, 0, 0)
   return date
 }
 
-/** Next scheduled occurrence strictly after `now`, honouring the weekday selection. */
+/** Next scheduled occurrence strictly after `now` (every plan fires daily). */
 export function nextOccurrence(schedule: Schedule, now: number): Date | null {
-  if (!schedule.enabled || schedule.days.length === 0) return null
+  if (!schedule.enabled) return null
   const [hours, minutes] = schedule.time.split(':').map(Number)
-  for (let offset = 0; offset <= 7; offset += 1) {
+  for (let offset = 0; offset <= 1; offset += 1) {
     const date = new Date(now)
     date.setDate(date.getDate() + offset)
-    if (!schedule.days.includes(date.getDay())) continue
     date.setHours(hours || 0, minutes || 0, 0, 0)
     if (date.getTime() > now) return date
   }
@@ -210,7 +188,7 @@ export function upcomingSlots(
     const spark = sparkById.get(schedule.sparkId)
     const at = nextSendForSchedule(schedule, history, now)
     if (!spark || !at) continue
-    slots.push({ schedule, spark, at, message: messageAt(schedule) })
+    slots.push({ schedule, spark, at, message: schedule.message })
   }
   return slots.sort((a, b) => a.at.getTime() - b.at.getTime())
 }
@@ -246,62 +224,6 @@ export function messageKey(message: SparkMessage): string {
   return isStickerMessage(message)
     ? `sticker:${message.stickerId}:${message.url}`
     : `text:${message}`
-}
-
-export function messageAt(schedule: Schedule, index = schedule.nextIndex): SparkMessage {
-  if (schedule.messages.length === 0) return ''
-  return schedule.messages[((index % schedule.messages.length) + schedule.messages.length) % schedule.messages.length]
-}
-
-export function describeDays(days: number[], locale: Locale = 'zh'): string {
-  const sorted = [...days].sort((a, b) => a - b)
-  if (sorted.length === 7) return translate(locale, 'days.everyDay')
-  if (sorted.length === 5 && [1, 2, 3, 4, 5].every((day) => sorted.includes(day))) {
-    return translate(locale, 'days.workdays')
-  }
-  if (sorted.length === 2 && sorted.includes(0) && sorted.includes(6)) {
-    return translate(locale, 'days.weekends')
-  }
-  if (sorted.length === 0) return translate(locale, 'days.none')
-  return [...WEEKDAYS_MON_FIRST]
-    .filter((day) => sorted.includes(day))
-    .map((day) => weekdayName(day, locale))
-    .join(translate(locale, 'days.separator'))
-}
-
-export function describeDaysCompact(days: number[], locale: Locale = 'zh'): string {
-  if (days.length === 7) return translate(locale, 'days.everyDay')
-  if (days.length === 5 && [1, 2, 3, 4, 5].every((day) => days.includes(day))) {
-    return translate(locale, 'days.workdays')
-  }
-  return describeDays(days, locale)
-}
-
-export function weekdayLabel(day: number, locale: Locale = 'zh'): string {
-  if (locale === 'zh') return translate('zh', `weekdayShort.${day}` as TranslationKey)
-  return weekdayName(day, locale)
-}
-
-/**
- * Plans that actually have a role today: already delivered, or still waiting for
- * a future slot within the current plan version. Resting days and plans enabled
- * after their slot has passed are excluded.
- */
-export function schedulesActiveToday(
-  schedules: Schedule[],
-  history: Delivery[],
-  now: number,
-): Schedule[] {
-  const today = new Date(now).getDay()
-  return schedules.filter((schedule) => {
-    if (!schedule.enabled || !schedule.days.includes(today)) return false
-    const deliveredToday = history.some(
-      (item) => item.scheduleId === schedule.id && isSameDay(item.scheduledFor, now),
-    )
-    if (deliveredToday) return true
-    const slot = todaySlot(schedule, now)
-    return Boolean(slot && slot.getTime() > now && slot.getTime() > schedule.enabledAt)
-  })
 }
 
 export interface QueueItem {
@@ -351,7 +273,7 @@ export function buildTodayQueue(
         schedule,
         spark,
         at: slot,
-        message: messageAt(schedule),
+        message: schedule.message,
         status: 'pending',
       })
     }
@@ -386,7 +308,7 @@ export function buildUpcomingQueue(
       schedule,
       spark,
       at,
-      message: messageAt(schedule),
+      message: schedule.message,
       status: 'pending',
     })
   }

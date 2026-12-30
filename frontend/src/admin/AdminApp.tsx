@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'motion/react'
 import {
+  CalendarClock,
   ClipboardList,
   LayoutDashboard,
   Languages,
@@ -10,6 +11,8 @@ import {
   Mail,
   MonitorSmartphone,
   Moon,
+  Send,
+  Settings,
   Smartphone,
   Sun,
   Users,
@@ -26,8 +29,11 @@ import { errorMessage, isUnauthorized } from '../lib/api'
 import { SPRING_POP, SPRING_SOFT, pageVariants } from '../lib/motion'
 import { AdminOverviewPage } from './AdminOverviewPage'
 import { AdminUsersPage } from './AdminUsersPage'
+import { AdminSchedulesPage } from './AdminSchedulesPage'
+import { AdminDeliveriesPage } from './AdminDeliveriesPage'
 import { AdminEmailPage } from './AdminEmailPage'
 import { AdminAuditPage } from './AdminAuditPage'
+import { AdminSettingsPage } from './AdminSettingsPage'
 
 type AdminTab = { path: string; labelKey: TranslationKey; Icon: LucideIcon }
 
@@ -42,8 +48,16 @@ const NAV_GROUPS: ReadonlyArray<{ labelKey?: TranslationKey; tabs: ReadonlyArray
     ],
   },
   {
+    labelKey: 'admin.group.tasks',
+    tabs: [
+      { path: '/admin/schedules', labelKey: 'admin.tab.schedules', Icon: CalendarClock },
+      { path: '/admin/deliveries', labelKey: 'admin.tab.deliveries', Icon: Send },
+    ],
+  },
+  {
     labelKey: 'admin.group.system',
     tabs: [
+      { path: '/admin/settings', labelKey: 'admin.tab.settings', Icon: Settings },
       { path: '/admin/email', labelKey: 'admin.tab.email', Icon: Mail },
       { path: '/admin/audit', labelKey: 'admin.tab.audit', Icon: ClipboardList },
     ],
@@ -117,6 +131,8 @@ export function AdminApp({ themePreference, onSetTheme }: AdminAppProps) {
   if (active === '/admin/users') page = <AdminUsersPage key="spark" onAuthLost={onAuthLost} />
   else if (active === '/admin/douyin')
     page = <AdminUsersPage key="douyin" mode="douyin" onAuthLost={onAuthLost} />
+  else if (active === '/admin/schedules') page = <AdminSchedulesPage onAuthLost={onAuthLost} />
+  else if (active === '/admin/deliveries') page = <AdminDeliveriesPage onAuthLost={onAuthLost} />
   else if (active === '/admin/email')
     page = (
       <AdminEmailPage
@@ -127,6 +143,8 @@ export function AdminApp({ themePreference, onSetTheme }: AdminAppProps) {
     )
 
   else if (active === '/admin/audit') page = <AdminAuditPage onAuthLost={onAuthLost} />
+  else if (active === '/admin/settings')
+    page = <AdminSettingsPage onAuthLost={onAuthLost} toast={toast} />
   else page = <AdminOverviewPage onAuthLost={onAuthLost} />
 
   return (

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AppState, DouyinAccount, Schedule, Spark, User } from './types'
-import { api, errorMessage, isUnauthorized } from './api'
+import type { AppState, DouyinAccount, Schedule, Spark } from './types'
+import { api, errorMessage, eventsUrl, isUnauthorized } from './api'
+import type { BatchSendResult, SaveSchedulePayload } from './api'
 import type { Locale } from './i18n'
 
 export interface AuthInput {
@@ -21,18 +22,27 @@ const EMPTY_STATE: AppState = {
   startedAt: 0,
 }
 
-const POLL_INTERVAL_MS = 10_000
+/**
+ * Safety net for environments where the SSE stream is blocked by a proxy:
+ * a slow poll while a Douyin account is connected. Live updates arrive via
+ * `GET /api/events` instead. The interval is normally supplied by the backend
+ * (`fallbackPollSecs`, editable in the admin console); this is the fallback.
+ */
+const DEFAULT_FALLBACK_POLL_SECS = 60
+/** Lower bound matching the backend's validation range. */
+const MIN_FALLBACK_POLL_SECS = 5
 
 /**
- * Server-backed workspace. Every mutation posts to the axum backend and
- * replaces local state with the canonical workspace it returns; the backend
- * scheduler performs the actual deliveries, so the UI polls while connected.
+ * Server-backed user state. Every mutation posts to the axum backend and
+ * replaces local state with the canonical state it returns; the backend
+ * scheduler performs the actual deliveries, and change events arrive over an
+ * SSE stream (`/api/events`), which triggers a quiet refetch.
  *
  * A `version` counter guards against out-of-order responses: a response whose
  * request started before another action (logout, a newer mutation, refresh)
  * is ignored instead of overwriting newer state.
  */
-export function useWorkspace(
+export function useAppState(
   locale: Locale = 'zh',
   options: { onError?: (message: string) => void } = {},
 ) {
@@ -59,11 +69,31 @@ export function useWorkspace(
     [],
   )
 
+  /**
+   * Background refetch triggered by a push event. Unlike `refresh` it never
+   * claims a new version, so a change notice that lands while a user action
+   * is still in flight cannot discard that action's response.
+   */
+  const sync = useCallback(async (): Promise<void> => {
+    const startedVersion = version.current
+    try {
+      const next = await api.state()
+      if (startedVersion !== version.current) return
+      setState(next)
+    } catch (error) {
+      if (startedVersion !== version.current) return
+      if (isUnauthorized(error)) {
+        version.current += 1
+        setState(EMPTY_STATE)
+      }
+    }
+  }, [])
+
   useEffect(() => {
     let alive = true
     const startedVersion = version.current
     api
-      .workspace()
+      .state()
       .then((next) => {
         if (!alive || startedVersion !== version.current) return
         version.current += 1
@@ -84,29 +114,55 @@ export function useWorkspace(
   const hasUser = Boolean(state.user)
   const hasDouyin = Boolean(state.douyin)
 
+  // Live updates: the backend pushes `state` whenever this user's data
+  // changes (scheduler delivery, friend sync, admin action, another tab) and
+  // `session` when sessions are revoked. EventSource reconnects on its own.
+  useEffect(() => {
+    if (loading || !hasUser || typeof EventSource === 'undefined') return
+    const source = new EventSource(eventsUrl(), { withCredentials: true })
+    source.addEventListener('state', () => {
+      void sync()
+    })
+    source.addEventListener('session', () => {
+      // Re-check the session; a 401 in `sync` clears the local state, which
+      // tears this stream down. If our session survived, EventSource simply
+      // reconnects after the server closed the stream.
+      void sync()
+    })
+    return () => {
+      source.close()
+    }
+  }, [loading, hasUser, sync])
+
+  // Safety net: a slow poll in case the SSE stream cannot get through a proxy.
+  // The interval comes from the state snapshot so the admin console can
+  // retune it without a frontend rebuild.
+  const fallbackPollSecs = Math.max(
+    MIN_FALLBACK_POLL_SECS,
+    state.fallbackPollSecs ?? DEFAULT_FALLBACK_POLL_SECS,
+  )
   useEffect(() => {
     if (loading || !hasUser || !hasDouyin) return
-    let cancelled = false
-    const timer = window.setInterval(async () => {
-      const pollVersion = version.current
-      try {
-        const next = await api.workspace()
-        if (!cancelled && pollVersion === version.current) {
-          version.current += 1
-          setState(next)
-        }
-      } catch (error) {
-        if (!cancelled && pollVersion === version.current && isUnauthorized(error)) {
-          version.current += 1
-          setState(EMPTY_STATE)
-        }
-      }
-    }, POLL_INTERVAL_MS)
+    const timer = window.setInterval(() => {
+      void sync()
+    }, fallbackPollSecs * 1000)
     return () => {
-      cancelled = true
       window.clearInterval(timer)
     }
-  }, [loading, hasUser, hasDouyin])
+  }, [loading, hasUser, hasDouyin, fallbackPollSecs, sync])
+
+  // Coming back to the tab catches up immediately instead of waiting for an
+  // event that may have been missed while the connection was suspended.
+  useEffect(() => {
+    if (loading || !hasUser) return
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void sync()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [loading, hasUser, sync])
 
   const login = useCallback(async (input: AuthInput) => {
     const requestVersion = ++version.current
@@ -151,11 +207,11 @@ export function useWorkspace(
     setState(EMPTY_STATE)
   }, [])
 
-  /** Re-reads the workspace, e.g. after the backend finished a Douyin connect. */
+  /** Re-reads the state, e.g. after the backend finished a Douyin connect. */
   const refresh = useCallback(async (): Promise<boolean> => {
     const requestVersion = ++version.current
     try {
-      const next = await api.workspace()
+      const next = await api.state()
       if (requestVersion !== version.current) return false
       version.current += 1
       setState(next)
@@ -170,7 +226,7 @@ export function useWorkspace(
   }, [reportError])
 
   /**
-   * Runs a mutation and applies its workspace response only if no newer
+   * Runs a mutation and applies its state response only if no newer
    * action started while it was in flight.
    */
   const commit = useCallback(
@@ -250,13 +306,43 @@ export function useWorkspace(
     [apply],
   )
 
+  const toggleSchedules = useCallback(
+    (scheduleIds: string[], enabled: boolean) =>
+      apply(() => api.toggleSchedules(scheduleIds, enabled)),
+    [apply],
+  )
+
+  const saveSchedules = useCallback(
+    (scheduleIds: string[], payload: SaveSchedulePayload) =>
+      apply(() => api.saveSchedules(scheduleIds, payload)),
+    [apply],
+  )
+
+  /** Returns per-recipient results, or null when the request itself failed. */
+  const sendNowBatch = useCallback(
+    async (scheduleIds: string[]): Promise<BatchSendResult[] | null> => {
+      let results: BatchSendResult[] | null = null
+      const ok = await apply(async () => {
+        const response = await api.sendNowBatch(scheduleIds)
+        results = response.results
+        return response.state
+      })
+      return ok ? results : null
+    },
+    [apply],
+  )
+
+  const deleteSparks = useCallback(
+    (sparkIds: string[]) => apply(() => api.deleteSparks(sparkIds)),
+    [apply],
+  )
+
   const saveSchedule = useCallback(
     (draft: Schedule) =>
       apply(() =>
         api.saveSchedule(draft.id, {
           time: draft.time,
-          days: draft.days,
-          messages: draft.messages,
+          message: draft.message,
           enabled: draft.enabled,
         }),
       ),
@@ -272,8 +358,7 @@ export function useWorkspace(
             douyinId: spark.douyinId,
             tone: spark.tone,
             time: schedule.time,
-            days: schedule.days,
-            messages: schedule.messages,
+            message: schedule.message,
             enabled: schedule.enabled,
             conversationId: spark.conversationId,
             conversationShortId: spark.conversationShortId,
@@ -290,7 +375,7 @@ export function useWorkspace(
   )
 
   const updateUser = useCallback(
-    (user: User) => apply(() => api.updateProfile(user)),
+    (user: { name: string; email: string; code?: string }) => apply(() => api.updateProfile(user)),
     [apply],
   )
 
@@ -313,7 +398,11 @@ export function useWorkspace(
     sendNow,
     retryDelivery,
     toggleSchedule,
+    toggleSchedules,
     saveSchedule,
+    saveSchedules,
+    sendNowBatch,
+    deleteSparks,
     addSparks,
     updateUser,
     setPref,

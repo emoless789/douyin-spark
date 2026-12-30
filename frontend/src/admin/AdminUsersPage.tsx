@@ -1,23 +1,32 @@
 import { useEffect, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
-import { AnimatePresence, motion } from 'motion/react'
-import { X } from 'lucide-react'
+import type { FormEvent } from 'react'
 import { Badge, Button, Card } from '../components/ui'
+import { Modal } from '../components/Modal'
 import { useI18n } from '../lib/i18n'
 import type { Translate } from '../lib/i18n'
-import { EASE_IN, EASE_OUT, SPRING_SOFT } from '../lib/motion'
 import { adminApi, fmtRate, fmtTime } from '../lib/adminApi'
 import type { AdminDelivery, UserDetail, UserPage, UserRow } from '../lib/adminApi'
 import { errorMessage, isUnauthorized } from '../lib/api'
-import { describeDays, messagePreview } from '../lib/format'
+import { messagePreview } from '../lib/format'
+import type { TranslationKey } from '../lib/i18n'
 import { ErrorLine, Pager, SectionTitle, StatTile } from './shared'
 
 const PAGE_SIZE = 20
+const DETAIL_PAGE_SIZE = 50
+
+type StatusFilter = 'all' | 'active' | 'disabled'
+
+const STATUS_FILTERS: ReadonlyArray<[StatusFilter, TranslationKey]> = [
+  ['all', 'admin.users.filterAll'],
+  ['active', 'admin.users.filterActive'],
+  ['disabled', 'admin.users.filterDisabled'],
+]
 
 function methodLabel(t: Translate, method: string): string {
   if (method === 'qr') return t('admin.method.qr')
   if (method === 'password') return t('admin.method.password')
   if (method === 'sms') return t('admin.method.sms')
+  if (method === 'playwright') return t('admin.method.playwright')
   return method
 }
 
@@ -33,6 +42,7 @@ export function AdminUsersPage({
   const douyinMode = mode === 'douyin'
   const [input, setInput] = useState('')
   const [q, setQ] = useState('')
+  const [status, setStatus] = useState<StatusFilter>('all')
   const [page, setPage] = useState(1)
   const [data, setData] = useState<UserPage | null>(null)
   const [error, setError] = useState('')
@@ -43,7 +53,13 @@ export function AdminUsersPage({
   useEffect(() => {
     let cancelled = false
     adminApi
-      .users({ q: q || undefined, douyin: douyinMode, page, pageSize: PAGE_SIZE })
+      .users({
+        q: q || undefined,
+        douyin: douyinMode,
+        status: status === 'all' ? undefined : status,
+        page,
+        pageSize: PAGE_SIZE,
+      })
       .then((result) => {
         if (cancelled) return
         setData(result)
@@ -57,7 +73,7 @@ export function AdminUsersPage({
     return () => {
       cancelled = true
     }
-  }, [q, page, version, douyinMode, onAuthLost])
+  }, [q, page, status, version, douyinMode, onAuthLost])
 
   const search = (event: FormEvent) => {
     event.preventDefault()
@@ -65,11 +81,17 @@ export function AdminUsersPage({
     setQ(input.trim())
   }
 
+  const changeStatus = (next: StatusFilter) => {
+    setStatus(next)
+    setPage(1)
+  }
+
   const headers = douyinMode
     ? [
         t('admin.users.colDouyin'),
         t('admin.douyin.colLinked'),
         t('admin.users.colToday'),
+        t('admin.users.colAllTime'),
         t('admin.douyin.colConnected'),
         t('admin.users.colStatus'),
       ]
@@ -78,6 +100,7 @@ export function AdminUsersPage({
         t('admin.users.colDouyin'),
         t('admin.users.colSparks'),
         t('admin.users.colToday'),
+        t('admin.users.colAllTime'),
         t('admin.users.colDates'),
         t('admin.users.colStatus'),
       ]
@@ -109,11 +132,27 @@ export function AdminUsersPage({
         </div>
       </div>
 
+      <div className="inline-flex w-fit gap-1 rounded-lg border border-border bg-muted/40 p-0.5">
+        {STATUS_FILTERS.map(([id, labelKey]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => changeStatus(id)}
+            aria-pressed={status === id}
+            className={`h-7 cursor-pointer rounded-md px-3 text-[13px] font-medium ${
+              status === id ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {t(labelKey)}
+          </button>
+        ))}
+      </div>
+
       <ErrorLine message={error} />
 
       <Card className="overflow-hidden p-0">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[960px] border-collapse text-left text-[13px]">
+          <table className="w-full min-w-[1160px] border-collapse text-left text-[13px]">
             <thead className="bg-muted/50 text-[12px] text-muted-foreground">
               <tr>
                 {headers.map((header) => (
@@ -140,17 +179,13 @@ export function AdminUsersPage({
         )}
       </Card>
 
-      <AnimatePresence>
-        {selected && (
-          <UserDrawer
-            key="user-drawer"
-            userId={selected}
-            onClose={() => setSelected(null)}
-            onChanged={() => setVersion((v) => v + 1)}
-            onAuthLost={onAuthLost}
-          />
-        )}
-      </AnimatePresence>
+      <UserDrawer
+        key={selected ?? 'closed'}
+        userId={selected}
+        onClose={() => setSelected(null)}
+        onChanged={() => setVersion((v) => v + 1)}
+        onAuthLost={onAuthLost}
+      />
     </div>
   )
 }
@@ -174,6 +209,9 @@ function UserTableRow({
     <>
       <div className="font-medium text-foreground">{row.name}</div>
       <div className="mt-0.5 text-[12px] text-muted-foreground">{row.email}</div>
+      <div className="mt-0.5 text-[11.5px] text-muted-foreground/80 tabular-nums">
+        {t('admin.users.userIdLine', { id: row.id, sessions: row.activeSessions })}
+      </div>
     </>
   )
   const douyinCell = row.douyin ? (
@@ -199,6 +237,21 @@ function UserTableRow({
       </div>
     </>
   )
+  const allTimeCell = (
+    <>
+      <div>
+        {row.allTime.sent}/{row.allTime.sends}
+      </div>
+      <div className="mt-0.5 text-[12px] text-muted-foreground">
+        {t('admin.users.successRate', { rate: fmtRate(row.allTime.successRate) })}
+      </div>
+      {row.lastDeliveryAt && (
+        <div className="mt-0.5 text-[12px] text-muted-foreground tabular-nums">
+          {t('admin.users.lastDelivery', { time: fmtTime(row.lastDeliveryAt, locale) })}
+        </div>
+      )}
+    </>
+  )
 
   return (
     <tr
@@ -210,6 +263,7 @@ function UserTableRow({
           <td className="px-4 py-3">{douyinCell}</td>
           <td className="px-4 py-3">{userCell}</td>
           <td className="px-4 py-3 tabular-nums">{todayCell}</td>
+          <td className="px-4 py-3 tabular-nums">{allTimeCell}</td>
           <td className="px-4 py-3 text-[12.5px] text-muted-foreground tabular-nums">
             {fmtTime(row.douyin?.connectedAt, locale)}
           </td>
@@ -226,6 +280,7 @@ function UserTableRow({
             </div>
           </td>
           <td className="px-4 py-3 tabular-nums">{todayCell}</td>
+          <td className="px-4 py-3 tabular-nums">{allTimeCell}</td>
           <td className="px-4 py-3 text-[12.5px] text-muted-foreground tabular-nums">
             <div>{t('admin.users.joined', { time: fmtTime(row.createdAt, locale) })}</div>
             <div className="mt-0.5">{t('admin.users.lastLogin', { time: fmtTime(row.lastLoginAt, locale) })}</div>
@@ -243,7 +298,7 @@ function UserDrawer({
   onChanged,
   onAuthLost,
 }: {
-  userId: string
+  userId: string | null
   onClose: () => void
   onChanged: () => void
   onAuthLost: () => void
@@ -254,13 +309,15 @@ function UserDrawer({
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [tempPassword, setTempPassword] = useState<string | null>(null)
+  const [detailPage, setDetailPage] = useState(1)
 
   const [version, setVersion] = useState(0)
 
   useEffect(() => {
+    if (!userId) return
     let cancelled = false
     adminApi
-      .userDetail(userId)
+      .userDetail(userId, detailPage, DETAIL_PAGE_SIZE)
       .then((result) => {
         if (cancelled) return
         setDetail(result)
@@ -274,7 +331,7 @@ function UserDrawer({
     return () => {
       cancelled = true
     }
-  }, [userId, version, onAuthLost])
+  }, [userId, detailPage, version, onAuthLost])
 
   const run = async (action: () => Promise<string | void>) => {
     setBusy(true)
@@ -293,41 +350,42 @@ function UserDrawer({
     }
   }
 
-  if (!detail) {
+  if (!detail || !userId) {
     return (
-      <Shell onClose={onClose} label={t('admin.drawer.label')} closeLabel={t('admin.drawer.closeDetail')}>
-        <ErrorLine message={error} />
-        {!error && <p className="text-[13px] text-muted-foreground">{t('admin.loading')}</p>}
-      </Shell>
+      <Modal
+        open={userId !== null}
+        onClose={onClose}
+        title={t('admin.drawer.label')}
+        size="lg"
+      >
+        <div className="px-1 pb-2">
+          <ErrorLine message={error} />
+          {!error && <p className="text-[13px] text-muted-foreground">{t('admin.loading')}</p>}
+        </div>
+      </Modal>
     )
   }
 
   const { user, douyin, stats } = detail
+  const activeSessions = detail.sessions.filter((s) => s.active).length
   const sparkName = (id: string) =>
     detail.sparks.find((s) => s.id === id)?.name ?? t('admin.drawer.deletedSpark')
 
   return (
-    <Shell onClose={onClose} label={t('admin.drawer.label')} closeLabel={t('admin.drawer.closeDetail')}>
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="m-0 truncate text-[17px] font-semibold tracking-tight">{user.name}</h2>
-          <p className="mt-1 truncate text-[12.5px] text-muted-foreground">{user.email}</p>
-          <p className="mt-1 text-[12px] text-muted-foreground tabular-nums">
-            {t('admin.drawer.dates', {
-              created: fmtTime(user.createdAt, locale),
-              login: fmtTime(user.lastLoginAt, locale),
-            })}
-          </p>
-        </div>
-        <button
-          type="button"
-          aria-label={t('common.close')}
-          onClick={onClose}
-          className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <X aria-hidden="true" className="size-4" />
-        </button>
-      </div>
+    <Modal
+      open={userId !== null}
+      onClose={onClose}
+      title={user.name}
+      description={user.email}
+      size="lg"
+    >
+      <div className="flex flex-col gap-5 px-1 pb-2">
+        <p className="m-0 text-[12px] text-muted-foreground tabular-nums">
+          {t('admin.drawer.dates', {
+            created: fmtTime(user.createdAt, locale),
+            login: fmtTime(user.lastLoginAt, locale),
+          })}
+        </p>
 
       <ErrorLine message={error} />
       {notice && (
@@ -335,6 +393,29 @@ function UserDrawer({
           {notice}
         </p>
       )}
+
+      <section className="flex flex-col gap-2">
+        <SectionTitle>{t('admin.drawer.accountInfo')}</SectionTitle>
+        <Card className="p-4 text-[13px]">
+          <dl className="m-0 grid grid-cols-[120px_1fr] gap-x-3 gap-y-2">
+            <dt className="text-muted-foreground">{t('admin.drawer.userId')}</dt>
+            <dd className="m-0 font-mono text-[12px] break-all text-foreground">{user.id}</dd>
+            <dt className="text-muted-foreground">{t('admin.drawer.startedAt')}</dt>
+            <dd className="m-0 text-foreground tabular-nums">{fmtTime(user.startedAt, locale)}</dd>
+            <dt className="text-muted-foreground">{t('admin.drawer.prefs')}</dt>
+            <dd className="m-0 text-foreground">
+              {t('admin.drawer.prefsValue', {
+                failure: t(user.prefs.notifyFailure ? 'admin.drawer.on' : 'admin.drawer.off'),
+                summary: t(user.prefs.notifySummary ? 'admin.drawer.on' : 'admin.drawer.off'),
+              })}
+            </dd>
+            <dt className="text-muted-foreground">{t('admin.drawer.douyinUpdatedAt')}</dt>
+            <dd className="m-0 text-foreground tabular-nums">
+              {fmtTime(detail.douyinSessionUpdatedAt, locale)}
+            </dd>
+          </dl>
+        </Card>
+      </section>
 
       <section className="flex flex-col gap-2">
         <SectionTitle>{t('admin.drawer.pairing')}</SectionTitle>
@@ -364,7 +445,7 @@ function UserDrawer({
 
       <section className="flex flex-col gap-2">
         <SectionTitle>{t('admin.drawer.sendStats')}</SectionTitle>
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <StatTile
             label={t('admin.drawer.today')}
             value={`${stats.today.sent}/${stats.today.sends}`}
@@ -380,7 +461,41 @@ function UserDrawer({
             value={`${stats.last30Days.sent}/${stats.last30Days.sends}`}
             hint={fmtRate(stats.last30Days.successRate)}
           />
+          <StatTile
+            label={t('admin.drawer.allTime')}
+            value={`${stats.allTime.sent}/${stats.allTime.sends}`}
+            hint={fmtRate(stats.allTime.successRate)}
+          />
         </div>
+      </section>
+
+      <section className="flex flex-col gap-2">
+        <SectionTitle aside={t('admin.drawer.sessionsAside', { total: detail.sessions.length, active: activeSessions })}>
+          {t('admin.drawer.sessions')}
+        </SectionTitle>
+        <Card className="divide-y divide-border">
+          {detail.sessions.length === 0 && (
+            <p className="m-0 p-4 text-[13px] text-muted-foreground">{t('admin.drawer.noSessions')}</p>
+          )}
+          {detail.sessions.map((session, index) => (
+            <div
+              key={`${session.createdAt}-${session.expiresAt}-${index}`}
+              className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]"
+            >
+              <span className="text-muted-foreground tabular-nums">
+                {t('admin.drawer.sessionLine', {
+                  created: fmtTime(session.createdAt, locale),
+                  expires: fmtTime(session.expiresAt, locale),
+                })}
+              </span>
+              {session.active ? (
+                <Badge tone="success">{t('admin.drawer.sessionActive')}</Badge>
+              ) : (
+                <Badge tone="neutral">{t('admin.drawer.sessionExpired')}</Badge>
+              )}
+            </div>
+          ))}
+        </Card>
       </section>
 
       <section className="flex flex-col gap-2">
@@ -449,11 +564,23 @@ function UserDrawer({
             <p className="m-0 p-4 text-[13px] text-muted-foreground">{t('admin.drawer.noSparks')}</p>
           )}
           {detail.sparks.map((spark) => (
-            <div key={spark.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-[13px]">
-              <span className="font-medium text-foreground">{spark.name}</span>
-              <span className="text-[12px] text-muted-foreground tabular-nums">
-                {t('admin.drawer.sparkLine', { douyinId: spark.douyinId || '—', streak: spark.streak })}
-              </span>
+            <div key={spark.id} className="flex flex-col gap-1 px-4 py-2.5 text-[13px]">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="font-medium text-foreground">{spark.name}</span>
+                <span className="text-[12px] text-muted-foreground tabular-nums">
+                  {t('admin.drawer.sparkLine', { douyinId: spark.douyinId || '—', streak: spark.streak })}
+                </span>
+              </div>
+              <div className="text-[12px] text-muted-foreground">
+                {t('admin.drawer.sparkConversation', { id: spark.conversationId || '—' })}
+                {spark.conversationType !== undefined &&
+                  ` · ${
+                    spark.conversationType === 2 ? t('admin.drawer.sparkGroup') : t('admin.drawer.sparkDirect')
+                  }`}
+                {spark.sparkStatusText &&
+                  ` · ${t('admin.drawer.sparkStatus', { status: spark.sparkStatusText })}`}
+              </div>
+              <div className="font-mono text-[11px] break-all text-muted-foreground/80">{spark.id}</div>
             </div>
           ))}
         </Card>
@@ -473,47 +600,81 @@ function UserDrawer({
             <p className="m-0 p-4 text-[13px] text-muted-foreground">{t('admin.drawer.noSchedules')}</p>
           )}
           {detail.schedules.map((schedule) => (
-            <div key={schedule.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-[13px]">
-              <div className="min-w-0">
-                <div className="truncate font-medium text-foreground">{sparkName(schedule.sparkId)}</div>
-                <div className="mt-0.5 text-[12px] text-muted-foreground tabular-nums">
-                  {t('admin.drawer.scheduleLine', {
-                    time: schedule.time,
-                    days: describeDays(schedule.days, locale),
-                    count: schedule.messages.length,
-                  })}
+            <div key={schedule.id} className="flex flex-col gap-1 px-4 py-2.5 text-[13px]">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-medium text-foreground">{sparkName(schedule.sparkId)}</div>
+                  <div className="mt-0.5 text-[12px] text-muted-foreground tabular-nums">
+                    {t('admin.drawer.scheduleLine', {
+                      time: schedule.time,
+                      message: messagePreview(schedule.message) || '—',
+                    })}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {schedule.enabled ? (
+                    <Badge tone="success">{t('admin.schedules.enabled')}</Badge>
+                  ) : (
+                    <Badge tone="neutral">{t('admin.schedules.paused')}</Badge>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() =>
+                      run(async () => {
+                        await adminApi.toggleSchedule(userId, schedule.id, !schedule.enabled)
+                        return schedule.enabled ? t('admin.drawer.noticePaused') : t('admin.drawer.noticeResumed')
+                      })
+                    }
+                  >
+                    {schedule.enabled ? t('admin.drawer.pause') : t('admin.drawer.resume')}
+                  </Button>
                 </div>
               </div>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() =>
-                  run(async () => {
-                    await adminApi.toggleSchedule(userId, schedule.id, !schedule.enabled)
-                    return schedule.enabled ? t('admin.drawer.noticePaused') : t('admin.drawer.noticeResumed')
-                  })
-                }
-              >
-                {schedule.enabled ? t('admin.drawer.pause') : t('admin.drawer.resume')}
-              </Button>
+              <div className="text-[12px] text-muted-foreground tabular-nums">
+                {t('admin.drawer.scheduleMeta', {
+                  created: fmtTime(schedule.createdAt, locale),
+                  enabled: fmtTime(schedule.enabledAt, locale),
+                })}
+              </div>
+              <div className="font-mono text-[11px] break-all text-muted-foreground/80">
+                {schedule.id} · {schedule.sparkId}
+              </div>
             </div>
           ))}
         </Card>
       </section>
 
       <section className="flex flex-col gap-2">
-        <SectionTitle aside={t('admin.drawer.deliveriesAside')}>{t('admin.drawer.deliveries')}</SectionTitle>
+        <SectionTitle aside={t('admin.drawer.deliveriesAsideTotal', { total: detail.deliveriesTotal })}>
+          {t('admin.drawer.deliveries')}
+        </SectionTitle>
         <Card className="divide-y divide-border">
           {detail.deliveries.length === 0 && (
             <p className="m-0 p-4 text-[13px] text-muted-foreground">{t('admin.drawer.noDeliveries')}</p>
           )}
           {detail.deliveries.map((delivery) => (
-            <DeliveryLine key={delivery.id} delivery={delivery} spark={sparkName(delivery.sparkId)} />
+            <DeliveryLine
+              key={delivery.id}
+              delivery={delivery}
+              spark={delivery.sparkName ?? sparkName(delivery.sparkId)}
+            />
           ))}
+          {detail.deliveriesTotal > detail.deliveriesPageSize && (
+            <div className="border-t border-border">
+              <Pager
+                page={detail.deliveriesPage}
+                pageSize={detail.deliveriesPageSize}
+                total={detail.deliveriesTotal}
+                onPage={setDetailPage}
+              />
+            </div>
+          )}
         </Card>
       </section>
-    </Shell>
+      </div>
+    </Modal>
   )
 }
 
@@ -529,48 +690,17 @@ function DeliveryLine({ delivery, spark }: { delivery: AdminDelivery; spark: str
           <Badge tone="danger">{t('admin.drawer.failed')}</Badge>
         )}
       </div>
-      <div className="text-[12px] text-muted-foreground tabular-nums">{fmtTime(delivery.sentAt, locale)}</div>
-      <div className="truncate text-[12.5px] text-muted-foreground">{messagePreview(delivery.message)}</div>
-      {delivery.error && <div className="text-[12px] text-destructive">{delivery.error}</div>}
+      <div className="flex flex-wrap gap-x-3 text-[12px] text-muted-foreground tabular-nums">
+        <span>{fmtTime(delivery.sentAt, locale)}</span>
+        <span>{t('admin.drawer.deliveryScheduledFor', { time: fmtTime(delivery.scheduledFor, locale) })}</span>
+      </div>
+      <div className="break-words whitespace-pre-wrap text-[12.5px] text-muted-foreground">
+        {messagePreview(delivery.message) || t('admin.drawer.deliveryEmptyMessage')}
+      </div>
+      {delivery.error && <div className="text-[12px] break-words text-destructive">{delivery.error}</div>}
+      <div className="font-mono text-[11px] break-all text-muted-foreground/80">
+        {delivery.id} · {delivery.scheduleId}
+      </div>
     </div>
-  )
-}
-
-function Shell({
-  children,
-  onClose,
-  label,
-  closeLabel,
-}: {
-  children: ReactNode
-  onClose: () => void
-  label: string
-  closeLabel: string
-}) {
-  return (
-    <motion.div
-      className="fixed inset-0 z-40 flex justify-end"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1, transition: { duration: 0.2, ease: EASE_OUT } }}
-      exit={{ opacity: 0, transition: { duration: 0.16, ease: EASE_IN } }}
-    >
-      <motion.button
-        type="button"
-        aria-label={closeLabel}
-        onClick={onClose}
-        className="absolute inset-0 cursor-default bg-foreground/20"
-      />
-      <motion.aside
-        role="dialog"
-        aria-modal="true"
-        aria-label={label}
-        className="relative flex h-full w-full max-w-[600px] flex-col gap-5 overflow-y-auto border-l border-border bg-card p-6 shadow-lg"
-        initial={{ x: '100%' }}
-        animate={{ x: 0, transition: SPRING_SOFT }}
-        exit={{ x: '100%', transition: { duration: 0.2, ease: EASE_IN } }}
-      >
-        {children}
-      </motion.aside>
-    </motion.div>
   )
 }

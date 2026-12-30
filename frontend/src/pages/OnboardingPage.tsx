@@ -3,8 +3,10 @@ import { motion } from 'motion/react'
 import type { Theme } from '../lib/hooks'
 import type { DouyinAccount, User } from '../lib/types'
 import { useI18n } from '../lib/i18n'
+import { useToasts } from '../lib/useToasts'
 import { SPRING_POP, fadeUpItem, listItem, staggerContainer } from '../lib/motion'
 import { ConnectPanel } from '../components/ConnectPanel'
+import { ToastViewport } from '../components/Toast'
 import { BrandMark, Button, Card } from '../components/ui'
 
 const STEPS = [
@@ -36,6 +38,7 @@ export function OnboardingPage({
   onLogout: () => void
 }) {
   const { locale, toggleLocale, t } = useI18n()
+  const { toasts, toast, dismissToast } = useToasts()
   return (
     <div className="flex min-h-dvh flex-col bg-background">
       <header className="flex items-center justify-between gap-4 px-5 py-4 sm:px-8">
@@ -152,7 +155,7 @@ export function OnboardingPage({
               {t('onboarding.cardDesc')}
             </p>
           </div>
-          <ConnectPanel onComplete={onConnect} ctaLabel={t('onboarding.cta')} />
+          <ConnectPanel onComplete={onConnect} ctaLabel={t('onboarding.cta')} toast={toast} />
         </Card>
         </motion.div>
       </main>
@@ -160,6 +163,7 @@ export function OnboardingPage({
       <footer className="px-5 pb-5 text-center text-[13px] text-muted-foreground">
         {t('onboarding.footer')}
       </footer>
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   )
 }
